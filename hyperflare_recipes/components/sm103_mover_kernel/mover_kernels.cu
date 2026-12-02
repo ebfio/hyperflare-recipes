@@ -48,10 +48,21 @@ struct alignas(64) LayerMoverDesc {
     uint32_t scale_rows2;        // hidden_size (multiple of 128)
     uint32_t scale_cols2;        // intermediate_size / 16 (multiple of 4)
     uint64_t csf_scratch_mode;   // 1 if hbm_planes[3] is a 1-row scratch buffer (dst_row = 0 on swap)
-    uint64_t _pad_tail;          // preserves 192-byte descriptor alignment
+    uint64_t scalar_swap_desc;   // optional const ScalarSwapDesc* in HBM (0 = none; copies 4 per-slot NVFP4 scalars)
+};
+
+struct alignas(16) ScalarSwapDesc {
+    uint64_t host_scalars;           // const float4[num_host_experts] in HBM: (output1, output1_gate, output2, gate_alpha)
+    uint64_t hbm_output1_scale;      // float[num_hbm_slots] in HBM
+    uint64_t hbm_output1_gate_scale; // float[num_hbm_slots] in HBM
+    uint64_t hbm_output2_scale;      // float[num_hbm_slots] in HBM
+    uint64_t hbm_gate_alpha;         // float[num_hbm_slots] in HBM
+    uint64_t _pad;
 };
 
 static_assert(sizeof(LayerMoverDesc) == 192, "LayerMoverDesc layout mismatch");
+static_assert(sizeof(ScalarSwapDesc) == 48, "ScalarSwapDesc layout mismatch");
+static_assert(offsetof(LayerMoverDesc, scalar_swap_desc) == 184, "LayerMoverDesc scalar_swap_desc offset mismatch");
 static_assert(offsetof(LayerMoverDesc, predictor_state) == 136, "LayerMoverDesc predictor_state offset mismatch");
 static_assert(offsetof(LayerMoverDesc, hbm_w13_scale) == 144, "LayerMoverDesc hbm_w13_scale offset mismatch");
 
@@ -154,12 +165,30 @@ struct alignas(64) PredictorLayerState {
     uint32_t interval_steps;    // minimum active steps between enqueue waves for this layer
     uint32_t cooldown_steps;    // minimum active steps before re-enqueuing the same cold expert
     uint32_t max_enqueues;      // cap on swap requests enqueued per layer invocation (<= 4)
-    uint32_t max_predict_rows;  // skip scoring/enqueueing when num_rows > max_predict_rows
-    uint32_t num_host_experts;  // movable host-backed experts [0, num_host_experts); >= num_host_experts are pinned HBM-only
-    uint32_t _pad[13];
+    uint32_t max_predict_rows;      // skip scoring/enqueueing when num_rows > max_predict_rows
+    uint32_t num_host_experts;      // movable host-backed experts [0, num_host_experts); >= num_host_experts are pinned HBM-only
+    uint32_t max_score_multiplier;  // 0 = uncapped TinyLFU (fb = sc >> 9); > 0 = bounded decayed-LRU (cap = mult * promote_threshold)
+    uint32_t _pad[12];
 };
 
 static_assert(sizeof(PredictorLayerState) == 128, "PredictorLayerState layout mismatch");
+static_assert(offsetof(PredictorLayerState, max_score_multiplier) == 76, "PredictorLayerState max_score_multiplier offset mismatch");
+
+__device__ __forceinline__ uint32_t predictor_max_score(uint32_t promote_threshold, uint32_t max_score_mult) {
+    if (max_score_mult == 0u) return 0x7FFFFFFFu;
+    return (promote_threshold <= (0x7FFFFFFFu / max_score_mult))
+        ? (promote_threshold * max_score_mult)
+        : 0x7FFFFFFFu;
+}
+
+__device__ __forceinline__ uint32_t predictor_victim_bucket(
+    uint32_t sc, uint32_t promote_threshold, uint32_t max_score_mult
+) {
+    if (max_score_mult == 0u) {
+        return (sc >> 9) < 0xFFFFu ? (sc >> 9) : 0xFFFFu;
+    }
+    return (sc < promote_threshold) ? 0u : ((sc >> 6) < 0xFFFFu ? (sc >> 6) : 0xFFFFu);
+}
 
 __device__ __forceinline__ void worker_grid_barrier(MoverQueueHeader* hdr, uint32_t& local_sense) {
     __syncthreads();
@@ -561,6 +590,34 @@ __global__ void sm103_selective_stage_request_kernel(
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
+__global__ void sm103_wait_stage_complete_kernel(
+    MoverQueueHeader* __restrict__ queue_hdr,
+    const uint32_t* __restrict__ req_seq_ptr
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    if (queue_hdr == nullptr || req_seq_ptr == nullptr) return;
+    const uint32_t seq = *req_seq_ptr;
+    if (seq == 0u) return;
+    StageRequest* slot = &queue_hdr->stage_slots[(seq - 1u) & kStageSlotMask];
+    while (true) {
+        uint32_t done = 0u;
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                     : "=r"(done) : "l"(&slot->done_seq) : "memory");
+        if (done == seq) break;
+        uint32_t running = 0u;
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                     : "=r"(running) : "l"(&queue_hdr->worker_running) : "memory");
+        if (running == 0u) break;
+        asm volatile("nanosleep.u32 32;");
+    }
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    uint32_t prev_in_flight = 0u;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], -1;"
+                 : "=r"(prev_in_flight) : "l"(&queue_hdr->stage_in_flight) : "memory");
+}
+
+
 __global__ void sm103_layer_enter_staged_kernel(
     const int32_t* __restrict__ live_slot_map,
     const int32_t* __restrict__ base_control,
@@ -929,14 +986,16 @@ __global__ void sm103_layer_enter_predict_kernel(
                     ? pred->num_host_experts
                     : num_experts;
 
-            const uint32_t max_score = (promote_threshold <= (0x7FFFFFFFu / 16u)) ? (promote_threshold * 16u) : 0x7FFFFFFFu;
+            const uint32_t max_score_mult = pred->max_score_multiplier;
+            const uint32_t max_score = predictor_max_score(promote_threshold, max_score_mult);
             for (uint32_t e = threadIdx.x; e < host_limit; e += blockDim.x) {
                 const int32_t slot = s_slot[e];
                 const uint32_t hits = s_hits[e];
                 uint32_t b = born[e];
                 uint32_t sc = scores[e];
 
-                // Bounded decayed-LRU: exponentially decay and cap scores so stale experts release slots quickly.
+                // Maintain decayed frequency score for both resident and cold experts.
+                // max_score_mult == 0 selects uncapped TinyLFU; > 0 selects bounded decayed-LRU.
                 if (decay_shift > 0u && decay_shift < 31u) {
                     sc = sc - (sc >> decay_shift);
                 }
@@ -962,7 +1021,7 @@ __global__ void sm103_layer_enter_predict_kernel(
                     if (eval_swap && hits == 0u) {
                         const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                         if (age >= min_age_steps) {
-                            const uint32_t fb = (sc < promote_threshold) ? 0u : ((sc >> 6) < 0xFFFFu ? (sc >> 6) : 0xFFFFu);
+                            const uint32_t fb = predictor_victim_bucket(sc, promote_threshold, max_score_mult);
                             const uint32_t idle = (step_now - ls) & 0x7FFFFFFFu;
                             const uint32_t rec_key = 0x7FFFFFFFu - idle;
                             const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
@@ -1261,7 +1320,8 @@ __global__ void sm103_predict_only_kernel(
                 ? pred->num_host_experts
                 : num_experts;
 
-        const uint32_t max_score = (promote_threshold <= (0x7FFFFFFFu / 16u)) ? (promote_threshold * 16u) : 0x7FFFFFFFu;
+        const uint32_t max_score_mult = pred->max_score_multiplier;
+        const uint32_t max_score = predictor_max_score(promote_threshold, max_score_mult);
         for (uint32_t e = threadIdx.x; e < host_limit; e += blockDim.x) {
             const int32_t slot = s_slot[e];
             const uint32_t hits = s_hits[e];
@@ -1292,7 +1352,7 @@ __global__ void sm103_predict_only_kernel(
                 if (eval_swap && hits == 0u) {
                     const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                     if (age >= min_age_steps) {
-                        const uint32_t fb = (sc < promote_threshold) ? 0u : ((sc >> 6) < 0xFFFFu ? (sc >> 6) : 0xFFFFu);
+                        const uint32_t fb = predictor_victim_bucket(sc, promote_threshold, max_score_mult);
                         const uint32_t idle = (step_now - ls) & 0x7FFFFFFFu;
                         const uint32_t rec_key = 0x7FFFFFFFu - idle;
                         const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
@@ -1766,8 +1826,9 @@ __global__ void sm103_persistent_mover_kernel(
                                                 if ((b & 0x80000000u) == 0u) continue;
                                                 const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                                                 if (age < min_age) continue;
-                                                const uint32_t e_sc = scores[e];
-                                                const uint32_t fb = (e_sc < pred->promote_threshold) ? 0u : ((e_sc >> 6) < 0xFFFFu ? (e_sc >> 6) : 0xFFFFu);
+                                                const uint32_t fb = predictor_victim_bucket(
+                                                    scores[e], pred->promote_threshold, pred->max_score_multiplier
+                                                );
                                                 const uint32_t idle = (step_now - last_seen[e]) & 0x7FFFFFFFu;
                                                 const uint32_t rec_key = 0x7FFFFFFFu - idle;
                                                 const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
@@ -1887,13 +1948,14 @@ __global__ void sm103_persistent_mover_kernel(
                                 uint32_t n_cold = 0u;
                                 uint32_t n_vic = 0u;
 
-                                const uint32_t max_score = (promote_threshold <= (0x7FFFFFFFu / 16u)) ? (promote_threshold * 16u) : 0x7FFFFFFFu;
+                                const uint32_t max_score_mult = pred->max_score_multiplier;
+                                const uint32_t max_score = predictor_max_score(promote_threshold, max_score_mult);
                                 for (uint32_t e = 0u; e < host_limit; ++e) {
                                     const int32_t slot_val = live_map[e];
                                     const uint32_t hits = static_cast<uint32_t>(s_pred_hits[e]);
                                     uint32_t b = born[e];
                                     uint32_t sc = scores[e];
-                                    // Bounded decayed-LRU: cap decayed score so stale resident experts release slots rapidly.
+                                    // max_score_mult == 0 selects uncapped TinyLFU; > 0 selects bounded decayed-LRU.
                                     if (decay_shift > 0u && decay_shift < 31u) sc = sc - (sc >> decay_shift);
                                     if (hits > 0u) {
                                         const uint32_t capped = hits < 16u ? hits : 16u;
@@ -1915,7 +1977,7 @@ __global__ void sm103_persistent_mover_kernel(
                                         if (eval_swap && hits == 0u) {
                                             const uint32_t age = (step_now - (b & 0x7FFFFFFFu)) & 0x7FFFFFFFu;
                                             if (age >= min_age_steps) {
-                                                const uint32_t fb = (sc < promote_threshold) ? 0u : ((sc >> 6) < 0xFFFFu ? (sc >> 6) : 0xFFFFu);
+                                                const uint32_t fb = predictor_victim_bucket(sc, promote_threshold, max_score_mult);
                                                 const uint32_t idle = (step_now - ls) & 0x7FFFFFFFu;
                                                 const uint32_t rec_key = 0x7FFFFFFFu - idle;
                                                 const uint64_t vk = (static_cast<uint64_t>(fb) << 48) |
@@ -2015,7 +2077,9 @@ __global__ void sm103_persistent_mover_kernel(
                         asm volatile("st.release.gpu.global.u32 [%0], %1;"
                                      :: "l"(&hdr->predict_head), "r"(phead + 1u) : "memory");
                         pred_offload_count += 1u;
-                        mirror_predictor_metrics();
+                        if (pred_offload_count <= 256u || (pred_offload_count & 63u) == 0u) {
+                            mirror_predictor_metrics();
+                        }
                         continue;
                     }
                 }
@@ -2289,6 +2353,31 @@ __global__ void sm103_persistent_mover_kernel(
             asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
             asm volatile("fence.proxy.async.global;" ::: "memory");
             asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        } else if (active_cmd == 1u && blockIdx.x == 0 && warp_id == kTmaWarps && lane_id == 0u
+                   && L.scalar_swap_desc != 0ull) {
+            // Raw 1D TMA decode swap: copy 4 per-slot NVFP4 scalars concurrently with warps 0..2 TMA.
+            const ScalarSwapDesc& S = *reinterpret_cast<const ScalarSwapDesc*>(L.scalar_swap_desc);
+            int32_t swap_src_row = 0;
+            int32_t swap_dst_row = 0;
+            asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                         : "=r"(swap_src_row) : "l"(&hdr->active_expert_in) : "memory");
+            asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                         : "=r"(swap_dst_row) : "l"(&hdr->active_spare_slot) : "memory");
+            if (S.host_scalars != 0ull && swap_src_row >= 0 && swap_dst_row >= 0) {
+                const float4 sc = reinterpret_cast<const float4*>(S.host_scalars)[swap_src_row];
+                if (S.hbm_output1_scale != 0ull) {
+                    reinterpret_cast<float*>(S.hbm_output1_scale)[swap_dst_row] = sc.x;
+                }
+                if (S.hbm_output1_gate_scale != 0ull) {
+                    reinterpret_cast<float*>(S.hbm_output1_gate_scale)[swap_dst_row] = sc.y;
+                }
+                if (S.hbm_output2_scale != 0ull) {
+                    reinterpret_cast<float*>(S.hbm_output2_scale)[swap_dst_row] = sc.z;
+                }
+                if (S.hbm_gate_alpha != 0ull) {
+                    reinterpret_cast<float*>(S.hbm_gate_alpha)[swap_dst_row] = sc.w;
+                }
+            }
         }
 
         // Step 4: Inter-CTA Barrier #2 ensures all 4 planes are committed in HBM.
@@ -2834,7 +2923,343 @@ void launch_persistent_mover(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void launch_wait_stage_complete(
+    torch::Tensor queue_header,
+    torch::Tensor req_seq
+) {
+    TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+    TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+    TORCH_CHECK(req_seq.is_cuda() && req_seq.scalar_type() == torch::kInt && req_seq.is_contiguous() && req_seq.numel() >= 1);
+    const c10::cuda::CUDAGuard device_guard(queue_header.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_wait_stage_complete_kernel<<<1, 1, 0, stream>>>(
+        reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr()),
+        reinterpret_cast<const uint32_t*>(req_seq.data_ptr())
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ void sm103_kuiper_dynamic_dispatch_kernel(
+    const int32_t* __restrict__ ids,
+    const float* __restrict__ route_w,
+    const int32_t* __restrict__ global_to_r0_map,
+    const int32_t* __restrict__ live_slot_map,
+    uint32_t* __restrict__ layer_epoch,
+    MoverQueueHeader* __restrict__ queue_hdr,
+    int32_t* __restrict__ t1_ids,
+    float* __restrict__ t1_w,
+    int32_t* __restrict__ t3_ids,
+    float* __restrict__ t3_w,
+    uint32_t num_rows,
+    uint32_t num_topk,
+    uint32_t num_global_experts,
+    uint32_t num_r0_experts,
+    uint32_t layer_idx,
+    uint32_t max_predict_rows
+) {
+    if (blockIdx.x != 0) return;
+
+    // 1. Dekker half 1: mark layer ACTIVE (even -> odd) and fence SC before reading live_slot_map.
+    if (threadIdx.x == 0) {
+        uint32_t old_ep;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(old_ep) : "l"(layer_epoch) : "memory");
+        asm volatile("fence.sc.gpu;" ::: "memory");
+    }
+    __syncthreads();
+
+    __shared__ int32_t s_g2r0[512];
+    __shared__ int32_t s_slot[512];
+    __shared__ uint32_t s_offload_mode;
+    __shared__ uint32_t s_offload_idx;
+
+    for (uint32_t g = threadIdx.x; g < num_global_experts; g += blockDim.x) {
+        s_g2r0[g] = global_to_r0_map[g];
+    }
+    for (uint32_t r = threadIdx.x; r < num_r0_experts; r += blockDim.x) {
+        int32_t slot = -1;
+        asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                     : "=r"(slot) : "l"(live_slot_map + r) : "memory");
+        s_slot[r] = slot;
+    }
+    __syncthreads();
+
+    const uint32_t total_routes = num_rows * num_topk;
+    if (threadIdx.x == 0) {
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        s_offload_mode = 0u;
+        s_offload_idx = 0u;
+        if (queue_hdr != nullptr && num_rows <= max_predict_rows && total_routes <= kMaxPredictRoutes) {
+            uint32_t running = 0u;
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                         : "=r"(running) : "l"(&queue_hdr->worker_running) : "memory");
+            if (running != 0u) {
+                uint32_t ptail = 0u;
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                             : "=r"(ptail) : "l"(&queue_hdr->predict_tail) : "memory");
+                while (true) {
+                    uint32_t phead = 0u;
+                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                 : "=r"(phead) : "l"(&queue_hdr->predict_head) : "memory");
+                    if (ptail - phead >= kPredictRingSize) {
+                        break;
+                    }
+                    uint32_t observed = 0u;
+                    asm volatile("atom.acq_rel.gpu.global.cas.b32 %0, [%1], %2, %3;"
+                                 : "=r"(observed)
+                                 : "l"(&queue_hdr->predict_tail), "r"(ptail), "r"(ptail + 1u)
+                                 : "memory");
+                    if (observed == ptail) {
+                        s_offload_idx = ptail;
+                        s_offload_mode = 1u;
+                        break;
+                    }
+                    ptail = observed;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    PredictEntry* entry = (s_offload_mode == 1u)
+        ? &queue_hdr->predict_ring[s_offload_idx & kPredictRingMask]
+        : nullptr;
+
+    for (uint32_t i = threadIdx.x; i < total_routes; i += blockDim.x) {
+        const int32_t g = ids[i];
+        const int32_t r0 = (g >= 0 && static_cast<uint32_t>(g) < num_global_experts) ? s_g2r0[g] : -1;
+        if (entry != nullptr) {
+            entry->routes[i] = static_cast<int16_t>(r0);
+        }
+        if (r0 >= 0 && static_cast<uint32_t>(r0) < num_r0_experts) {
+            const int32_t slot = s_slot[r0];
+            if (slot >= 0) {
+                t1_ids[i] = slot;
+                t1_w[i] = route_w[i];
+                t3_ids[i] = -1;
+                t3_w[i] = 0.0f;
+            } else {
+                t1_ids[i] = -1;
+                t1_w[i] = 0.0f;
+                t3_ids[i] = r0;
+                t3_w[i] = route_w[i];
+            }
+        } else {
+            t1_ids[i] = -1;
+            t1_w[i] = 0.0f;
+            t3_ids[i] = -1;
+            t3_w[i] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (entry != nullptr && threadIdx.x == 0) {
+        entry->layer_idx = layer_idx;
+        entry->num_routes = total_routes;
+        asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                     :: "l"(&entry->seq), "r"(s_offload_idx + 1u) : "memory");
+    }
+}
+
+__global__ void sm103_kuiper_epoch_exit_kernel(uint32_t* __restrict__ layer_epoch) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    uint32_t old_ep;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(old_ep) : "l"(layer_epoch) : "memory");
+}
+
+__global__ void sm103_kuiper_prefill_snapshot_kernel(
+    const int32_t* __restrict__ live_slot_map,
+    uint32_t* __restrict__ layer_epoch,
+    MoverQueueHeader* __restrict__ queue_hdr,
+    int32_t* __restrict__ out_live_snapshot,
+    int32_t* __restrict__ out_cold_ids,
+    int32_t* __restrict__ out_cold_map,
+    int32_t* __restrict__ out_cold_count,
+    uint32_t num_r0_experts,
+    uint32_t num_host_experts,
+    uint32_t max_cold
+) {
+    if (blockIdx.x != 0) return;
+    if (threadIdx.x == 0) {
+        if (queue_hdr != nullptr) {
+            uint32_t dummy = 0u;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(dummy) : "l"(&queue_hdr->stage_in_flight) : "memory");
+        }
+        uint32_t old_ep = 0u;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(old_ep) : "l"(layer_epoch) : "memory");
+        asm volatile("fence.sc.gpu;" ::: "memory");
+    }
+    __syncthreads();
+
+    for (uint32_t r = threadIdx.x; r < num_r0_experts; r += blockDim.x) {
+        int32_t slot = -1;
+        asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                     : "=r"(slot) : "l"(live_slot_map + r) : "memory");
+        out_live_snapshot[r] = slot;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        uint32_t c = 0u;
+        for (uint32_t e = 0u; e < num_host_experts; ++e) {
+            if (out_live_snapshot[e] < 0 && c < max_cold) {
+                out_cold_ids[c] = static_cast<int32_t>(e);
+                out_cold_map[e] = static_cast<int32_t>(c);
+                c += 1u;
+            } else {
+                out_cold_map[e] = -1;
+            }
+        }
+        for (uint32_t k = c; k < max_cold; ++k) {
+            out_cold_ids[k] = 0;
+        }
+        *out_cold_count = static_cast<int32_t>(c);
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
+}
+
+__global__ void sm103_kuiper_prefill_exit_kernel(
+    uint32_t* __restrict__ layer_epoch,
+    MoverQueueHeader* __restrict__ queue_hdr
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    uint32_t old_ep = 0u;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                 : "=r"(old_ep) : "l"(layer_epoch) : "memory");
+    if (queue_hdr != nullptr) {
+        uint32_t prev = 0u;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], -1;"
+                     : "=r"(prev) : "l"(&queue_hdr->stage_in_flight) : "memory");
+    }
+}
+
+void launch_kuiper_dynamic_dispatch(
+    torch::Tensor ids,
+    torch::Tensor route_w,
+    torch::Tensor global_to_r0_map,
+    torch::Tensor live_slot_map,
+    torch::Tensor layer_epoch,
+    torch::Tensor queue_header,
+    torch::Tensor t1_ids,
+    torch::Tensor t1_w,
+    torch::Tensor t3_ids,
+    torch::Tensor t3_w,
+    int layer_idx,
+    int max_predict_rows
+) {
+    TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == torch::kInt && ids.is_contiguous() && ids.dim() == 2);
+    TORCH_CHECK(route_w.is_cuda() && route_w.scalar_type() == torch::kFloat && route_w.is_contiguous() && route_w.sizes() == ids.sizes());
+    TORCH_CHECK(global_to_r0_map.is_cuda() && global_to_r0_map.scalar_type() == torch::kInt && global_to_r0_map.is_contiguous());
+    TORCH_CHECK(live_slot_map.is_cuda() && live_slot_map.scalar_type() == torch::kInt && live_slot_map.is_contiguous());
+    TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
+    TORCH_CHECK(t1_ids.is_cuda() && t1_ids.scalar_type() == torch::kInt && t1_ids.is_contiguous() && t1_ids.sizes() == ids.sizes());
+    TORCH_CHECK(t1_w.is_cuda() && t1_w.scalar_type() == torch::kFloat && t1_w.is_contiguous() && t1_w.sizes() == ids.sizes());
+    TORCH_CHECK(t3_ids.is_cuda() && t3_ids.scalar_type() == torch::kInt && t3_ids.is_contiguous() && t3_ids.sizes() == ids.sizes());
+    TORCH_CHECK(t3_w.is_cuda() && t3_w.scalar_type() == torch::kFloat && t3_w.is_contiguous() && t3_w.sizes() == ids.sizes());
+    const uint32_t num_global = static_cast<uint32_t>(global_to_r0_map.numel());
+    const uint32_t num_r0 = static_cast<uint32_t>(live_slot_map.numel());
+    TORCH_CHECK(num_global > 0u && num_global <= 512u && num_r0 > 0u && num_r0 <= 512u);
+    MoverQueueHeader* hdr_ptr = nullptr;
+    if (queue_header.numel() > 0) {
+        TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+        TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+        hdr_ptr = reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr());
+    }
+    const c10::cuda::CUDAGuard device_guard(ids.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_kuiper_dynamic_dispatch_kernel<<<1, 256, 0, stream>>>(
+        ids.data_ptr<int32_t>(),
+        route_w.data_ptr<float>(),
+        global_to_r0_map.data_ptr<int32_t>(),
+        live_slot_map.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(layer_epoch.data_ptr()),
+        hdr_ptr,
+        t1_ids.data_ptr<int32_t>(),
+        t1_w.data_ptr<float>(),
+        t3_ids.data_ptr<int32_t>(),
+        t3_w.data_ptr<float>(),
+        static_cast<uint32_t>(ids.size(0)),
+        static_cast<uint32_t>(ids.size(1)),
+        num_global,
+        num_r0,
+        static_cast<uint32_t>(layer_idx),
+        static_cast<uint32_t>(max_predict_rows)
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_kuiper_epoch_exit(torch::Tensor layer_epoch) {
+    TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
+    const c10::cuda::CUDAGuard device_guard(layer_epoch.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_kuiper_epoch_exit_kernel<<<1, 1, 0, stream>>>(
+        reinterpret_cast<uint32_t*>(layer_epoch.data_ptr())
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_kuiper_prefill_snapshot(
+    torch::Tensor live_slot_map,
+    torch::Tensor layer_epoch,
+    torch::Tensor queue_header,
+    torch::Tensor out_live_snapshot,
+    torch::Tensor out_cold_ids,
+    torch::Tensor out_cold_map,
+    torch::Tensor out_cold_count,
+    int num_host_experts,
+    int max_cold
+) {
+    TORCH_CHECK(live_slot_map.is_cuda() && live_slot_map.scalar_type() == torch::kInt && live_slot_map.is_contiguous());
+    TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
+    TORCH_CHECK(out_live_snapshot.is_cuda() && out_live_snapshot.scalar_type() == torch::kInt && out_live_snapshot.is_contiguous());
+    TORCH_CHECK(out_cold_ids.is_cuda() && out_cold_ids.scalar_type() == torch::kInt && out_cold_ids.is_contiguous());
+    TORCH_CHECK(out_cold_map.is_cuda() && out_cold_map.scalar_type() == torch::kInt && out_cold_map.is_contiguous());
+    TORCH_CHECK(out_cold_count.is_cuda() && out_cold_count.scalar_type() == torch::kInt && out_cold_count.is_contiguous());
+    const uint32_t num_r0 = static_cast<uint32_t>(live_slot_map.numel());
+    TORCH_CHECK(out_live_snapshot.numel() >= static_cast<int64_t>(num_r0));
+    TORCH_CHECK(num_host_experts > 0 && static_cast<uint32_t>(num_host_experts) <= num_r0);
+    TORCH_CHECK(max_cold > 0 && out_cold_ids.numel() >= max_cold && out_cold_map.numel() >= num_host_experts);
+    MoverQueueHeader* hdr_ptr = nullptr;
+    if (queue_header.numel() > 0) {
+        TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+        TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+        hdr_ptr = reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr());
+    }
+    const c10::cuda::CUDAGuard device_guard(live_slot_map.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    sm103_kuiper_prefill_snapshot_kernel<<<1, 256, 0, stream>>>(
+        live_slot_map.data_ptr<int32_t>(),
+        reinterpret_cast<uint32_t*>(layer_epoch.data_ptr()),
+        hdr_ptr,
+        out_live_snapshot.data_ptr<int32_t>(),
+        out_cold_ids.data_ptr<int32_t>(),
+        out_cold_map.data_ptr<int32_t>(),
+        out_cold_count.data_ptr<int32_t>(),
+        num_r0,
+        static_cast<uint32_t>(num_host_experts),
+        static_cast<uint32_t>(max_cold)
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_kuiper_prefill_exit(torch::Tensor layer_epoch, torch::Tensor queue_header) {
+    TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
+    MoverQueueHeader* hdr_ptr = nullptr;
+    if (queue_header.numel() > 0) {
+        TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
+        TORCH_CHECK(queue_header.numel() * queue_header.element_size() >= static_cast<int64_t>(sizeof(MoverQueueHeader)));
+        hdr_ptr = reinterpret_cast<MoverQueueHeader*>(queue_header.data_ptr());
+    }
+    const c10::cuda::CUDAGuard device_guard(layer_epoch.device());
+
 int layer_desc_bytes() { return static_cast<int>(sizeof(LayerMoverDesc)); }
+int scalar_swap_desc_bytes() { return static_cast<int>(sizeof(ScalarSwapDesc)); }
 int queue_header_bytes() { return static_cast<int>(sizeof(MoverQueueHeader)); }
 int queue_request_bytes() { return static_cast<int>(sizeof(MoverRequest)); }
 int predictor_state_bytes() { return static_cast<int>(sizeof(PredictorLayerState)); }
@@ -2880,6 +3305,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("launch_enqueue_swap", &flare::sm103_mover::launch_enqueue_swap);
     m.def("launch_enqueue_swap_batch", &flare::sm103_mover::launch_enqueue_swap_batch);
     m.def("launch_persistent_mover", &flare::sm103_mover::launch_persistent_mover);
+    m.def("launch_wait_stage_complete", &flare::sm103_mover::launch_wait_stage_complete,
+          py::arg("queue_header"), py::arg("req_seq"));
+    m.def("launch_kuiper_dynamic_dispatch", &flare::sm103_mover::launch_kuiper_dynamic_dispatch);
+    m.def("launch_kuiper_epoch_exit", &flare::sm103_mover::launch_kuiper_epoch_exit);
+    m.def("launch_kuiper_prefill_snapshot", &flare::sm103_mover::launch_kuiper_prefill_snapshot);
+    m.def("launch_kuiper_prefill_exit", &flare::sm103_mover::launch_kuiper_prefill_exit);
+    m.def("scalar_swap_desc_bytes", &flare::sm103_mover::scalar_swap_desc_bytes);
     m.def("layer_desc_bytes", &flare::sm103_mover::layer_desc_bytes);
     m.def("queue_header_bytes", &flare::sm103_mover::queue_header_bytes);
     m.def("queue_request_bytes", &flare::sm103_mover::queue_request_bytes);

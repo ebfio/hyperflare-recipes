@@ -162,8 +162,22 @@ def test_binary_descriptor_and_predictor_state_layouts():
     # Offsets [32:40] and [52:64] are read and restored by reset_runtime_state().
     assert struct.unpack_from("<2I", state, 32) == (32, 0)
     assert struct.unpack_from("<3I", state, 52) == (32, 4, 12)
-    assert struct.unpack_from("<11I", state, 32) == (32, 0, 7, 5, 512, 32, 4, 12, 2, 64, 320)
-    assert state[76:] == b"\x00" * (PREDICTOR_STATE_BYTES - 76)
+    assert struct.unpack_from("<12I", state, 32) == (32, 0, 7, 5, 512, 32, 4, 12, 2, 64, 320, 16)
+    assert state[80:] == b"\x00" * (PREDICTOR_STATE_BYTES - 80)
+
+    tinylfu_state = pack_predictor_layer_state(
+        scores_ptr=0x1100,
+        last_seen_ptr=0x2200,
+        born_ptr=0x3300,
+        cooldown_ptr=0x4400,
+        init_clock=32,
+        layer_idx=7,
+        config=PredictorConfig(max_score_multiplier=0),
+        num_host_experts=320,
+    )
+    assert struct.unpack_from("<I", tinylfu_state, 76) == (0,)
+    with pytest.raises(ValueError, match="max_score_multiplier"):
+        PredictorConfig(max_score_multiplier=-1)
 
 
 def test_persistent_worker_descriptor_contracts_and_proto_schema():

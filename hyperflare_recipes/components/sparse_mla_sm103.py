@@ -526,3 +526,19 @@ class Sm103PrefillSparseMLA(_CakeAttention):
         _cake(self.query, self.records[0], [self.positions, self.lengths, self.table, self.end], self.output,
               [self.latents, self.rope, self.lse, self.residual], self.handle)
         return self.output
+
+
+def __getattr__(name: str):
+    if name in (
+        "GLM_NSA_RECORD_BYTES",
+        "Sm103GlmNsaPrefillSparseMLA",
+        "Sm103GlmNsaSparseMLA",
+        "apply_interleaved_rope_qk",
+        "apply_interleaved_rope_reference",
+        "compute_glm_dsa_inv_freq",
+        "write_glm_nsa_mla_cache",
+    ):
+        from . import glm_nsa_mla_sm103
+
+        return getattr(glm_nsa_mla_sm103, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
