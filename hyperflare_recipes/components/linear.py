@@ -239,7 +239,7 @@ class UnquantizedProjection:
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         rhs = self.weight if weight is None else weight
         if self.dense:
-            sm103_projection.bf16_out(source, rhs, output, self.plan.handle)
+            sm103_projection.dense_out(source, rhs, output, self.plan.handle)
             return output
         return bf16_gemv.mm(source, rhs, out=output, plan=self.plan, bias=self.bias)
 
