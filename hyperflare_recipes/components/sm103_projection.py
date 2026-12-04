@@ -61,6 +61,9 @@ _QUANTIZED_BACKENDS = ("cute-dsl", "cutlass")
 _LOW_LATENCY_BACKEND = "cutedsl_low_latency"
 _BF16_BACKENDS = ("cute-dsl", "tinygemm", "cutlass")
 _FP4_BACKENDS = ("cute-dsl",)
+# FlashInfer's CuTeDSL low-M BF16 kernel requires 1 <= M <= 32 and 128-element K tiles.
+_CUTE_DSL_BF16_MAX_ROWS = 32
+_CUTE_DSL_BF16_CTA_K = 128
 # FlashInfer's MXFP8 GEMMs need at least one 128-row output tile.
 _MIN_QUANTIZED_N = 128
 # From this row capacity FlashInfer's CUDA activation quantizer is about twice as fast as b12x's
@@ -217,10 +220,30 @@ def _decode_tactic(choice):
     return backend, ast.literal_eval(tactic) if tactic else -1
 
 
+def _cute_dsl_bf16_supported(rows: int, in_features: int) -> bool:
+    return (
+        1 <= rows <= _CUTE_DSL_BF16_MAX_ROWS
+        and in_features > 0
+        and in_features % _CUTE_DSL_BF16_CTA_K == 0
+    )
+
+
+def _expanded_bf16_backends(query):
+    # CuTe-DSL requires 1 <= M <= 32 and K % 128 == 0; TinyGEMM requires N % 16 == 0.
+    return tuple(
+        backend
+        for backend in _BF16_BACKENDS
+        if (backend != "cute-dsl" or _cute_dsl_bf16_supported(query.rows, query.in_features))
+        and (backend != "tinygemm" or query.out_features % 16 == 0)
+    )
+
+
 def _backends(query, device=None):
     if query.mode == "quantized":
         return _mxfp8_tactics(query, device)
-    return {"expanded": _BF16_BACKENDS, "fp4": _FP4_BACKENDS}[query.mode]
+    if query.mode == "expanded":
+        return _expanded_bf16_backends(query)
+    return _FP4_BACKENDS
 
 
 def _validate_query(query, device):
@@ -736,7 +759,9 @@ def _dense_backends(query):
     aligned = query.out_features * output_bytes % 16 == 0 and query.in_features % 8 == 0
     if not aligned:
         return _DENSE_BACKENDS[:1]
-    return _DENSE_BF16_BACKENDS if query.out_dtype == "bfloat16" else _DENSE_BACKENDS
+    if query.out_dtype == "bfloat16" and _cute_dsl_bf16_supported(query.rows, query.in_features):
+        return _DENSE_BF16_BACKENDS
+    return _DENSE_BACKENDS
 
 
 DENSE_TUNING = native_contract(component_id=DENSE_COMPONENT, query_type=DenseProjectionQuery,
