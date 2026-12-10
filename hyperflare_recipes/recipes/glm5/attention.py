@@ -229,6 +229,7 @@ class PreparedGlm5Attention:
                 len_ex,
                 self.attended_ex,
                 softmax_scale=self.softmax_scale,
+                page_table=page_table,
                 session=session,
                 name=f"{name}.mla",
                 workspace=workspace,
@@ -324,20 +325,13 @@ class PreparedGlm5Attention:
                 cache=self.latent_cache,
             )
         else:
-            safe_log = selected_indices.clamp_min(0)
-            safe_col = (safe_log.to(torch.int64) // GLM_NSA_PAGE_TOKENS).clamp(max=page_table.shape[1] - 1)
-            phys_page = page_table.gather(1, safe_col).to(torch.int32)
-            phys_indices = torch.where(
-                (selected_indices >= 0) & (phys_page >= 0),
-                phys_page * GLM_NSA_PAGE_TOKENS + (safe_log % GLM_NSA_PAGE_TOKENS),
-                -1,
-            ).to(torch.int32)
             attended = self.mla(
                 q_absorbed,
                 q_rope,
-                phys_indices,
+                selected_indices,
                 visible_lengths,
                 selected_lengths,
+                page_table=page_table,
                 cache=self.latent_cache,
             )
         expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1).contiguous()

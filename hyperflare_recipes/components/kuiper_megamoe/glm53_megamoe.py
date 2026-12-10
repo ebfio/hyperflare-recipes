@@ -10,7 +10,7 @@ SM103 Parallax stack (`ignition export` + `flare run`, zero vLLM dependency).
 
 Key features:
   * Explicit configuration via `Glm5Parameters` / `PreparedKuiperMegaLayer` (`mega_moe`,
-    `mega_lane_clusters`, `mega_steal`, `rtx_timeout_ns`, `peer_early`, `trap_on_timeout`)
+    `mega_lane_clusters`, `mega_steal`, `rtx_timeout_ns`, `trap_on_timeout`)
     with no hidden environment-variable switches.
   * Zero duplicate weight copy: encodes TMA descriptors directly over HyperFlare's existing
     TRT-LLM `MajorK` + `R128c4` HBM weights (`TrtllmNvfp4Experts`) and mapped Grace C2C weights.
@@ -39,115 +39,6 @@ try:
     import torch
 except ImportError:  # Allow offline CPU math/layout/ABI verification on torch-less workstations
     torch = None  # type: ignore[assignment]
-
-# Minimal mailbox layout constants kept for optional peer ABI compatibility (unused on 1-GPU TP1 Parallax).
-PEER_LAYERS = 80
-PEER_MAX_TOKENS = 64
-PEER_TOPK = 8
-PEER_PICKS = PEER_MAX_TOKENS * PEER_TOPK
-PEER_NO_ID = 511
-BOX_HEAD = 0
-BOX_EHEAD = 8
-BOX_IDS = 128
-BOX_GAM = BOX_IDS + PEER_PICKS * 4
-BOX_EARLY = BOX_GAM + PEER_PICKS * 4
-BOX_STAT = BOX_EARLY + PEER_MAX_TOKENS * 4
-BOX_DONE = BOX_STAT + 128
-BOX_X = 16384
-
-
-def _align_up(value: int, alignment: int) -> int:
-    return ((value + alignment - 1) // alignment) * alignment
-
-
-def next_seq(seq: int) -> int:
-    s = seq & 0xFFFFFFFF
-    nxt = (s + 1) & 0xFFFFFFFF
-    lo23 = nxt & 0x7FFFFF
-    if lo23 == 0:
-        return (s + 2) & 0xFFFFFFFF
-    if lo23 == 0x7FFFFF:
-        return (s + 3) & 0xFFFFFFFF
-    return nxt
-
-
-def id_word(seq: int, local_id: int) -> int:
-    lid = PEER_NO_ID if local_id < 0 else (local_id & PEER_NO_ID)
-    return (((seq & 0xFFFFFFFF) << 9) | lid) & 0xFFFFFFFF
-
-
-def head_word(seq: int, layer: int, rows: int) -> int:
-    return (((seq & 0xFFFFFFFF) << 32) | ((layer & 0xFF) << 8) | (rows & 0xFF)) & 0xFFFFFFFFFFFFFFFF
-
-
-@dataclass(frozen=True)
-class KuiperMegaMailboxLayout:
-    hidden_size: int = 6144
-    max_tokens: int = PEER_MAX_TOKENS
-    top_k: int = PEER_TOPK
-    max_layers: int = PEER_LAYERS
-    num_frames: int = 2
-
-    @property
-    def box_head(self) -> int:
-        return BOX_HEAD
-
-    @property
-    def box_ehead(self) -> int:
-        return BOX_EHEAD
-
-    @property
-    def box_ids(self) -> int:
-        return BOX_IDS
-
-    @property
-    def box_gam(self) -> int:
-        return BOX_GAM
-
-    @property
-    def box_early(self) -> int:
-        return BOX_EARLY
-
-    @property
-    def box_stat(self) -> int:
-        return BOX_STAT
-
-    @property
-    def box_done(self) -> int:
-        return BOX_DONE
-
-    @property
-    def box_x(self) -> int:
-        return BOX_X
-
-    @property
-    def x_slot_bytes(self) -> int:
-        return _align_up(self.max_tokens * self.hidden_size * 2, 4096)
-
-    @property
-    def box_y(self) -> int:
-        return self.box_x + 2 * self.x_slot_bytes
-
-    @property
-    def y_slot_bytes(self) -> int:
-        return _align_up(self.max_tokens * self.hidden_size * 4, 4096)
-
-    @property
-    def frame_bytes(self) -> int:
-        return self.box_y + 2 * self.y_slot_bytes
-
-    @property
-    def total_bytes(self) -> int:
-        return self.num_frames * self.frame_bytes
-
-    def done_offset(self, layer: int, frame: int = 0) -> int:
-        return frame * self.frame_bytes + self.box_done + layer * 128
-
-    def x_offset(self, layer: int, frame: int = 0) -> int:
-        return frame * self.frame_bytes + self.box_x + (layer & 1) * self.x_slot_bytes
-
-    def y_offset(self, layer: int, frame: int = 0) -> int:
-        return frame * self.frame_bytes + self.box_y + (layer & 1) * self.y_slot_bytes
 
 HERE = Path(__file__).resolve().parent
 
@@ -196,7 +87,6 @@ ERR_ROUTE_TILE_OVERFLOW = 1 << 11
 DEFAULT_MEGA_LANE = 4
 DEFAULT_MEGA_STEAL = False
 DEFAULT_MEGA_RTX_TIMEOUT_MS = 10000
-DEFAULT_MEGA_PEER_EARLY = True
 DEFAULT_MEGA_TRAP_ON_TIMEOUT = False
 
 # Compile flags (SM103a/SM100a, no FMA contraction so exact rounding matches reference)
@@ -944,7 +834,6 @@ class Glm53MegaRuntime:
         self.hbm_stages = hbm_stages
         self.up_first = up_first
         self.static_first_wave = static_first_wave
-        self.layout_spec = KuiperMegaMailboxLayout(hidden_size=hidden)
         self.cu = _load_cu_driver()
 
         build_root = Path(build_dir)
@@ -1053,17 +942,7 @@ class Glm53MegaRuntime:
             self.route_threads = int(rv[4])
             self.route_w_smem = int(rv[5])
             self.route_rowb = int(rv[6])
-            assert (rv[7], rv[8], rv[9], rv[10], rv[11], rv[12], rv[13], rv[14], rv[15]) == (
-                BOX_IDS,
-                BOX_GAM,
-                BOX_EARLY,
-                BOX_STAT,
-                BOX_DONE,
-                BOX_X,
-                self.layout_spec.box_y,
-                self.layout_spec.frame_bytes,
-                max_tiles,
-            ), f"glm53_route_mega.cu mailbox ABI mismatch: {rv[7:]}"
+            assert rv[15] == max_tiles, f"glm53_route_mega.cu max_tiles ABI mismatch: cuda={rv[15]} py={max_tiles}"
 
             aligned_max_tokens = ((max_tokens + 7) // 8) * 8
             max_route_smem = self.route_w_smem + aligned_max_tokens * self.route_rowb
@@ -1122,8 +1001,6 @@ class Glm53MegaRuntime:
         tier2_map: torch.Tensor | None = None,
         layer_epoch: torch.Tensor | None = None,
         mover_queue_hdr: torch.Tensor | None = None,
-        mailbox_slab: torch.Tensor | None = None,
-        frame_index: torch.Tensor | None = None,
         error_flag: torch.Tensor | None = None,
         padding: torch.Tensor | None = None,
         idsb: torch.Tensor | None = None,
@@ -1162,9 +1039,9 @@ class Glm53MegaRuntime:
             tier2_map=0 if tier2_map is None else tier2_map.data_ptr(),
             layer_epoch=0 if layer_epoch is None else layer_epoch.data_ptr(),
             mover_queue_hdr=0 if mover_queue_hdr is None else mover_queue_hdr.data_ptr(),
-            mailbox_base=0 if mailbox_slab is None else mailbox_slab.data_ptr(),
-            frame_index=0 if frame_index is None else frame_index.data_ptr(),
-            frame_bytes=self.layout_spec.frame_bytes,
+            mailbox_base=0,
+            frame_index=0,
+            frame_bytes=0,
             idsb=0 if idsb is None else idsb.data_ptr(),
             gamb=0 if gamb is None else gamb.data_ptr(),
             error_flag=0 if error_flag is None else error_flag.data_ptr(),
@@ -1202,8 +1079,6 @@ class Glm53MegaRuntime:
         *,
         tokens: int,
         layer: int,
-        mailbox_slab: torch.Tensor | None = None,
-        frame_index: torch.Tensor | None = None,
         shared_out: torch.Tensor | None = None,
         error_flag: torch.Tensor | None = None,
         layer_epoch: torch.Tensor | None = None,
@@ -1215,6 +1090,7 @@ class Glm53MegaRuntime:
         extra_override: torch.Tensor | None = None,
         extra_done_override: torch.Tensor | None = None,
     ) -> None:
+        del layer
         assert y.dtype == torch.bfloat16 and y.is_contiguous() and y.shape == (tokens, self.H)
         assert 1 <= lane < self.sms // 2
         if extra_override is not None:
@@ -1222,13 +1098,6 @@ class Glm53MegaRuntime:
             done_ptr = 0 if extra_done_override is None else extra_done_override.data_ptr()
             fbytes = 0
             fidx_ptr = 0
-        elif mailbox_slab is not None:
-            # Frame-0 ping-pong offsets; kernel dynamically shifts by (*frame_index & 1) * frame_bytes!
-            base = mailbox_slab.data_ptr()
-            extra_ptr = base + self.layout_spec.y_offset(layer, frame=0)
-            done_ptr = base + self.layout_spec.done_offset(layer, frame=0)
-            fbytes = self.layout_spec.frame_bytes
-            fidx_ptr = 0 if frame_index is None else frame_index.data_ptr()
         else:
             extra_ptr, done_ptr, fbytes, fidx_ptr = 0, 0, 0, 0
 
@@ -1321,7 +1190,6 @@ class PreparedKuiperMegaLayer:
     route_scale: float = 2.5
     lane_clusters: int = DEFAULT_MEGA_LANE
     steal: bool = DEFAULT_MEGA_STEAL
-    peer_early: bool = DEFAULT_MEGA_PEER_EARLY
     rtx_timeout_ns: int = DEFAULT_MEGA_RTX_TIMEOUT_MS * 1_000_000
     trap_on_timeout: bool = DEFAULT_MEGA_TRAP_ON_TIMEOUT
     num_r0_experts: int = GLM53_EXPERTS
@@ -1340,7 +1208,7 @@ class PreparedKuiperMegaLayer:
 if torch is not None:
     @torch.library.custom_op(
         "flare::glm53_nvfp4_megamoe",
-        mutates_args=("mailbox_slab", "error_flag", "layer_epoch", "mover_queue_hdr"),
+        mutates_args=("error_flag", "layer_epoch", "mover_queue_hdr"),
     )
     def _glm53_nvfp4_megamoe(
         layer_handle: int,
@@ -1353,15 +1221,12 @@ if torch is not None:
         global_to_r0_map: torch.Tensor | None,
         live_slot_map: torch.Tensor | None,
         tier2_map: torch.Tensor | None,
-        mailbox_slab: torch.Tensor | None,
-        frame_index: torch.Tensor | None,
         shared_out: torch.Tensor | None,
         error_flag: torch.Tensor | None,
         layer_epoch: torch.Tensor | None,
         mover_queue_hdr: torch.Tensor | None,
         padding: torch.Tensor | None,
         use_dynamic_mover: bool,
-        use_persistent_peer: bool,
     ) -> torch.Tensor:
         bound = _LAYER_HANDLES.get(layer_handle)
         if bound is None or bound.runtime is None or bound.weights is None:
@@ -1386,10 +1251,6 @@ if torch is not None:
             )
 
         rflags = ROUTE_F_MEGA
-        if use_persistent_peer and mailbox_slab is not None:
-            rflags |= ROUTE_F_WRITE_X | ROUTE_F_PEER
-            if bound.peer_early:
-                rflags |= ROUTE_F_PEER_EARLY
         if use_dynamic_mover:
             rflags |= ROUTE_F_DYNAMIC_MOVER
         if bound.trap_on_timeout:
@@ -1412,8 +1273,6 @@ if torch is not None:
             tier2_map=tier2_map,
             layer_epoch=layer_epoch,
             mover_queue_hdr=mover_queue_hdr,
-            mailbox_slab=mailbox_slab,
-            frame_index=frame_index,
             error_flag=error_flag,
             padding=padding_u8,
             num_r0_experts=bound.num_r0_experts,
@@ -1426,8 +1285,6 @@ if torch is not None:
             y,
             tokens=tokens,
             layer=step_layer,
-            mailbox_slab=mailbox_slab if use_persistent_peer else None,
-            frame_index=frame_index,
             shared_out=shared_out,
             error_flag=error_flag,
             layer_epoch=layer_epoch if use_dynamic_mover else None,
@@ -1451,15 +1308,12 @@ if torch is not None:
         global_to_r0_map: torch.Tensor | None,
         live_slot_map: torch.Tensor | None,
         tier2_map: torch.Tensor | None,
-        mailbox_slab: torch.Tensor | None,
-        frame_index: torch.Tensor | None,
         shared_out: torch.Tensor | None,
         error_flag: torch.Tensor | None,
         layer_epoch: torch.Tensor | None,
         mover_queue_hdr: torch.Tensor | None,
         padding: torch.Tensor | None,
         use_dynamic_mover: bool,
-        use_persistent_peer: bool,
     ) -> torch.Tensor:
         if x.ndim != 2 or x.dtype != torch.bfloat16:
             raise ValueError(f"x must be 2D bfloat16, got shape={tuple(x.shape)} dtype={x.dtype}")
@@ -1497,11 +1351,9 @@ class PreparedKuiperMegaMoE:
         bound_layer: PreparedKuiperMegaLayer,
         *,
         use_dynamic_mover: bool,
-        use_persistent_peer: bool = False,
     ) -> None:
         self.bound = bound_layer
         self.use_dynamic_mover = use_dynamic_mover
-        self.use_persistent_peer = use_persistent_peer
 
     def forward(
         self,
@@ -1515,8 +1367,6 @@ class PreparedKuiperMegaMoE:
         global_to_r0_map: torch.Tensor | None = None,
         live_slot_map: torch.Tensor | None = None,
         tier2_map: torch.Tensor | None = None,
-        mailbox_slab: torch.Tensor | None = None,
-        frame_index: torch.Tensor | None = None,
         shared_out: torch.Tensor | None = None,
         error_flag: torch.Tensor | None = None,
         layer_epoch: torch.Tensor | None = None,
@@ -1534,13 +1384,10 @@ class PreparedKuiperMegaMoE:
             global_to_r0_map,
             live_slot_map,
             tier2_map,
-            mailbox_slab,
-            frame_index,
             shared_out,
             error_flag,
             layer_epoch,
             mover_queue_hdr,
             padding,
             self.use_dynamic_mover,
-            self.use_persistent_peer,
         )

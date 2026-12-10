@@ -544,11 +544,23 @@ def _glm_nsa_sparse_mla_reference_cpu(
     return out
 
 
+def _map_logical_to_phys_cpu(sel: torch.Tensor, page_table: torch.Tensor) -> torch.Tensor:
+    sel_cpu = sel.cpu().long()
+    pt_cpu = page_table.cpu().long()
+    safe_log = sel_cpu.clamp_min(0)
+    page_col = safe_log // GLM_NSA_PAGE_TOKENS
+    in_table = (sel_cpu >= 0) & (page_col < pt_cpu.shape[1])
+    safe_col = page_col.clamp(0, pt_cpu.shape[1] - 1)
+    phys_page = pt_cpu.gather(1, safe_col)
+    valid = in_table & (phys_page >= 0)
+    return torch.where(valid, phys_page * GLM_NSA_PAGE_TOKENS + (safe_log % GLM_NSA_PAGE_TOKENS), -1).to(torch.int32)
+
+
 @torch.no_grad()
 def test_glm_nsa_sparse_mla_decode_and_prefill_parity_cuda():
-    """Layer-2 SM103 parity for Sm103GlmNsaSparseMLA (decode) and Sm103GlmNsaPrefillSparseMLA (prefill)."""
+    """Layer-2 SM103 parity for Sm103GlmNsaSparseMLA (Triton + Cake decode, physical & fused paged) and prefill."""
     from ignition.preparation.scratch import ScratchArena
-    from ignition.preparation.session import RecordedPreparationSession
+    from ignition.preparation.tuning import RecordedPreparationSession
 
     device = _require_sm103()
     torch.manual_seed(656)
@@ -562,13 +574,35 @@ def test_glm_nsa_sparse_mla_decode_and_prefill_parity_cuda():
     slots_all = torch.arange(total_slots, dtype=torch.int64, device=device)
     write_glm_nsa_mla_cache(latents, k_rope, slots_all, cache)
 
-    # 1) Decode path (Sm103GlmNsaSparseMLA Triton split-K, functional mode).
+    # 1a) Decode Triton split-K (physical slots, page_table=None).
     dec_rows, width = 4, 32
     q_nope_d = torch.randn((dec_rows, GLM_NSA_HEADS, GLM_NSA_NOPE_DIM), dtype=torch.bfloat16, device=device) * 0.25
     q_rope_d = torch.randn((dec_rows, GLM_NSA_HEADS, GLM_NSA_ROPE_DIM), dtype=torch.bfloat16, device=device) * 0.25
     sel_d = torch.randint(0, total_slots, (dec_rows, width), dtype=torch.int32, device=device)
     lens_d = torch.tensor([32, 17, 1, 0], dtype=torch.int32, device=device)
     out_d_ex = torch.empty((dec_rows, GLM_NSA_HEADS, GLM_NSA_NOPE_DIM), dtype=torch.bfloat16, device=device)
+
+    # 1b) Decode Triton split-K with fused page_table lookup (non-identity pages, -1 page entry, -1 and OOB logical idx).
+    pt_d = torch.tensor([[2, 0, 1], [1, -1, 0], [0, 2, -1], [2, 1, 0]], dtype=torch.int32, device=device)
+    sel_d_log = torch.randint(0, total_slots, (dec_rows, width), dtype=torch.int32, device=device)
+    sel_d_log[0, 3] = -1
+    sel_d_log[1, 5] = total_slots + 17  # OOB logical position must mask to -1
+    out_dp_ex = torch.empty_like(out_d_ex)
+
+    # 1c) Decode Cake path (rows=8 > TRITON_ROWS) with fused page_table lookup in _gather_glm_nsa_records.
+    cake_rows = 8
+    q_nope_c = torch.randn((cake_rows, GLM_NSA_HEADS, GLM_NSA_NOPE_DIM), dtype=torch.bfloat16, device=device) * 0.25
+    q_rope_c = torch.randn((cake_rows, GLM_NSA_HEADS, GLM_NSA_ROPE_DIM), dtype=torch.bfloat16, device=device) * 0.25
+    pt_c = torch.tensor(
+        [[2, 0, 1], [1, 2, -1], [0, -1, 2], [2, 1, 0], [1, 0, 2], [0, 1, 2], [2, -1, 1], [0, 1, 2]],
+        dtype=torch.int32,
+        device=device,
+    )
+    sel_c_log = torch.randint(0, total_slots, (cake_rows, width), dtype=torch.int32, device=device)
+    sel_c_log[0, 4] = -1
+    sel_c_log[2, 7] = total_slots + 9  # OOB logical position must mask to -1
+    lens_c = torch.tensor([32, 24, 16, 12, 8, 4, 1, 0], dtype=torch.int32, device=device)
+    out_c_ex = torch.empty((cake_rows, GLM_NSA_HEADS, GLM_NSA_NOPE_DIM), dtype=torch.bfloat16, device=device)
 
     session = RecordedPreparationSession(
         compile_workers=1,
@@ -598,6 +632,34 @@ def test_glm_nsa_sparse_mla_decode_and_prefill_parity_cuda():
             name="test.dec_mla",
             workspace=arena,
         ).functional(session=session)
+        dec_paged_op = Sm103GlmNsaSparseMLA(
+            q_nope_d,
+            q_rope_d,
+            cache,
+            sel_d_log,
+            lens_d,
+            lens_d,
+            out_dp_ex,
+            softmax_scale=scale,
+            page_table=pt_d,
+            session=session,
+            name="test.dec_paged_mla",
+            workspace=arena,
+        ).functional(session=session)
+        dec_cake_op = Sm103GlmNsaSparseMLA(
+            q_nope_c,
+            q_rope_c,
+            cache,
+            sel_c_log,
+            lens_c,
+            lens_c,
+            out_c_ex,
+            softmax_scale=scale,
+            page_table=pt_c,
+            session=session,
+            name="test.dec_cake_mla",
+            workspace=arena,
+        ).functional(session=session)
 
         # 2) Prefill path (Sm103GlmNsaPrefillSparseMLA Cake backend, functional mode).
         pref_rows = 8
@@ -623,16 +685,35 @@ def test_glm_nsa_sparse_mla_decode_and_prefill_parity_cuda():
             workspace=arena,
         ).functional(session=session)
         session.tune(show_progress=False)
+        session.freeze()
 
-    actual_d = dec_op(q_nope_d, q_rope_d, sel_d, lens_d, lens_d)
-    actual_p = pref_op(q_nope_p, q_rope_p, sel_p, lens_p, table, end)
-    torch.cuda.synchronize(device)
+        actual_d = dec_op(q_nope_d, q_rope_d, sel_d, lens_d, lens_d)
+        actual_dp = dec_paged_op(q_nope_d, q_rope_d, sel_d_log, lens_d, lens_d, page_table=pt_d)
+        actual_c = dec_cake_op(q_nope_c, q_rope_c, sel_c_log, lens_c, lens_c, page_table=pt_c)
+        actual_p = pref_op(q_nope_p, q_rope_p, sel_p, lens_p, table, end)
+        torch.cuda.synchronize(device)
 
     ref_d = _glm_nsa_sparse_mla_reference_cpu(q_nope_d, q_rope_d, cache, sel_d, lens_d, softmax_scale=scale)
     diff_d = actual_d.cpu().float() - ref_d.float()
     rel_d = float((diff_d.norm() / ref_d.float().norm().clamp_min(1e-6)).item())
     assert rel_d < 3e-2
     assert (actual_d[3] == 0).all()
+
+    ref_dp = _glm_nsa_sparse_mla_reference_cpu(
+        q_nope_d, q_rope_d, cache, _map_logical_to_phys_cpu(sel_d_log, pt_d), lens_d, softmax_scale=scale
+    )
+    diff_dp = actual_dp.cpu().float() - ref_dp.float()
+    rel_dp = float((diff_dp.norm() / ref_dp.float().norm().clamp_min(1e-6)).item())
+    assert rel_dp < 3e-2
+    assert (actual_dp[3] == 0).all()
+
+    ref_c = _glm_nsa_sparse_mla_reference_cpu(
+        q_nope_c, q_rope_c, cache, _map_logical_to_phys_cpu(sel_c_log, pt_c), lens_c, softmax_scale=scale
+    )
+    diff_c = actual_c.cpu().float() - ref_c.float()
+    rel_c = float((diff_c.norm() / ref_c.float().norm().clamp_min(1e-6)).item())
+    assert rel_c < 3e-2
+    assert (actual_c[7] == 0).all()
 
     # Map logical prefill positions through `table` into physical slots for CPU reference.
     phys_sel_p = table.cpu()[(sel_p.cpu().long() // GLM_NSA_PAGE_TOKENS)] * GLM_NSA_PAGE_TOKENS + (
@@ -658,7 +739,7 @@ def test_sm103_draft_attention_functional_graph_replay_cuda():
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from ignition.components.state import StateLayout
     from ignition.preparation.scratch import ScratchArena
-    from ignition.preparation.session import RecordedPreparationSession
+    from ignition.preparation.tuning import RecordedPreparationSession
 
     device = _require_sm103()
     torch.manual_seed(202)
@@ -751,23 +832,26 @@ def test_sm103_draft_attention_functional_graph_replay_cuda():
         ).functional()
         session.tune(show_progress=False)
 
-    eager = attn(source, metadata)
-    torch.cuda.synchronize(device)
-    assert eager.shape == (tokens, hidden) and torch.isfinite(eager).all()
+        eager = attn(source, metadata)
+        torch.cuda.synchronize(device)
+        assert eager.shape == (tokens, hidden) and torch.isfinite(eager).all()
 
-    captured = torch.empty_like(eager)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured.copy_(attn(source, metadata))
-    torch.cuda.synchronize(device)
+        captured = torch.empty_like(eager)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with session.capture(), torch.cuda.graph(graph):
+                captured.copy_(attn(source, metadata))
+            torch.cuda.synchronize(device)
+            session.freeze()
 
-    alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
-    captured.fill_(float("nan"))
-    graph.replay()
-    torch.cuda.synchronize(device)
-    assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
-    torch.testing.assert_close(captured, eager, rtol=0, atol=0)
-    graph.reset()
+            alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            captured.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+            torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+        finally:
+            graph.reset()
 
 
 @torch.no_grad()
@@ -781,7 +865,7 @@ def test_speculative_round_predict_ring_layer_idx_alignment_cuda(tmp_path: Path)
     from hyperflare_recipes.components.weights import MLPWeights
     from hyperflare_recipes.recipes.glm5.weights import ThreeTierMoEWeights
     from ignition.preparation.scratch import ScratchArena
-    from ignition.preparation.session import RecordedPreparationSession
+    from ignition.preparation.tuning import RecordedPreparationSession
 
     device = _require_sm103()
     rt = mega_mod.Glm53MegaRuntime(
@@ -852,11 +936,6 @@ def test_speculative_round_predict_ring_layer_idx_alignment_cuda(tmp_path: Path)
         tier1_hbm=trt_stub,
         tier3_grace=GraceTier3Experts(
             cute=None,
-            trtllm_input_global_scale=trt_stub.input_global_scale,
-            trtllm_output1_scale=trt_stub.output1_scale,
-            trtllm_output1_gate_scale=trt_stub.output1_gate_scale,
-            trtllm_output2_scale=trt_stub.output2_scale,
-            trtllm_gate_alpha=trt_stub.gate_alpha,
             trtllm=trt_stub,
             grace_preformatted_trtllm=True,
         ),
