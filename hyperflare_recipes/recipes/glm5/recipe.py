@@ -216,23 +216,27 @@ class Glm5Parameters(RecipeParameters):
             resolved = resolved.without_speculation()
         elif resolved.speculation is not None and resolved.speculation.method != "dflash2":
             # Legacy L=78 MTP uses unpacked speculative{b}x{w} graphs, not packed verification.
+            if resolved.speculation.packed_verification or resolved.speculation.graph_budget is not None:
+                resolved = replace(
+                    resolved,
+                    speculation=replace(resolved.speculation, packed_verification=False, graph_budget=None),
+                )
+        elif resolved.speculation is not None and resolved.speculation.method == "dflash2":
+            # TP1 Parallax uses packed verification for DFlash2 and defaults to depth-matched M <= 16
+            # (explicit --speculative-token-capacity still overrides).
+            spec_updates: dict[str, Any] = {
+                "packed_verification": True,
+                "graph_budget": resolved.speculation.graph_budget or 64,
+            }
+            if (
+                getattr(args, "speculative_token_capacity", None) is None
+                and resolved.speculation.token_capacity is not None
+                and resolved.speculation.token_capacity > PARALLAX_SPECULATIVE_TOKEN_CAPACITY
+            ):
+                spec_updates["token_capacity"] = PARALLAX_SPECULATIVE_TOKEN_CAPACITY
             resolved = replace(
                 resolved,
-                speculation=replace(resolved.speculation, packed_verification=False, graph_budget=None),
-            )
-        elif (
-            resolved.speculation is not None
-            and resolved.speculation.method == "dflash2"
-            and getattr(args, "speculative_token_capacity", None) is None
-            and resolved.speculation.token_capacity > PARALLAX_SPECULATIVE_TOKEN_CAPACITY
-        ):
-            # TP1 Parallax defaults to depth-matched M <= 16 packed DFlash2 (explicit flag still overrides).
-            resolved = replace(
-                resolved,
-                speculation=replace(
-                    resolved.speculation,
-                    token_capacity=PARALLAX_SPECULATIVE_TOKEN_CAPACITY,
-                ),
+                speculation=replace(resolved.speculation, **spec_updates),
             )
         return resolved
 
@@ -468,8 +472,8 @@ RECIPE = Recipe(
             draft_tokens=2,
             max_draft_tokens=15,
             token_capacity=64,
-            packed_verification=True,
-            graph_budget=64,
+            packed_verification=False,
+            graph_budget=None,
             method="mtp",
             supported_methods=("mtp", "dflash2"),
         ),
