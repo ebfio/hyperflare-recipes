@@ -240,9 +240,9 @@ def _write_glm_nsa_cache_kernel(
         cols = g * 128 + tl.arange(0, 128)
         vals = tl.load(LatentPtr + row * latent_row_stride + cols).to(tl.float32)
         amax = tl.max(tl.abs(vals), axis=0)
-        scale = tl.where(amax > 0.0, amax * (1.0 / 448.0), 1.0)
-        inv_scale = tl.where(amax > 0.0, 1.0 / scale, 0.0)
-        q = tl.minimum(tl.maximum(vals * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
+        scale = tl.where(amax > 0.0, tl.div_rn(amax, 448.0), 1.0)
+        scaled = tl.where(amax > 0.0, tl.div_rn(vals, scale), 0.0)
+        q = tl.minimum(tl.maximum(scaled, -448.0), 448.0).to(tl.float8e4nv)
         tl.store(CacheU8Ptr + slot * 656 + cols, q.to(tl.uint8, bitcast=True))
         tl.store(CacheF32Ptr + slot * (656 // 4) + (512 // 4) + g, tl.where(amax > 0.0, scale, 0.0))
 
@@ -356,6 +356,7 @@ def _glm_nsa_sparse_mla(
     RecordsBF16,
     Selected,
     Counts,
+    PageTable,
     Output,
     PartialOut,
     PartialLse,
@@ -364,6 +365,8 @@ def _glm_nsa_sparse_mla(
     qrope_row_stride,
     qrope_head_stride,
     selected_row_stride,
+    page_table_row_stride,
+    table_width,
     output_row_stride,
     output_head_stride,
     SCALE_LOG2: tl.constexpr,
@@ -373,6 +376,8 @@ def _glm_nsa_sparse_mla(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SPLITS: tl.constexpr,
+    PAGE_TOKENS: tl.constexpr,
+    USE_PAGE_TABLE: tl.constexpr,
 ):
     row = tl.program_id(0)
     head_block = tl.program_id(1)
@@ -400,12 +405,27 @@ def _glm_nsa_sparse_mla(
 
     for tile in range(split, tl.cdiv(WIDTH, BLOCK_N), SPLITS):
         column = tile * BLOCK_N + columns
-        record = tl.load(
+        raw_idx = tl.load(
             Selected + row.to(tl.int64) * selected_row_stride + column,
             mask=(column < WIDTH) & (column < count),
             other=-1,
         )
-        valid = record >= 0
+        if USE_PAGE_TABLE:
+            log_valid = raw_idx >= 0
+            safe_log = tl.maximum(raw_idx, 0)
+            page_col = safe_log // PAGE_TOKENS
+            in_table = log_valid & (page_col < table_width)
+            safe_col = tl.minimum(page_col, table_width - 1).to(tl.int64)
+            phys_page = tl.load(
+                PageTable + row.to(tl.int64) * page_table_row_stride + safe_col,
+                mask=in_table,
+                other=-1,
+            )
+            valid = in_table & (phys_page >= 0)
+            record = tl.where(valid, phys_page * PAGE_TOKENS + (safe_log % PAGE_TOKENS), -1)
+        else:
+            record = raw_idx
+            valid = record >= 0
         latent, k_rope = _dequantize_glm_nsa(RecordsU8, RecordsF32, RecordsBF16, record, valid, BLOCK_N)
         scores = (tl.dot(q_nope, tl.trans(latent)) + tl.dot(q_rope, tl.trans(k_rope))) * SCALE_LOG2
         scores = tl.where(valid[None, :], scores, -1.0e20)
@@ -439,23 +459,43 @@ def _gather_glm_nsa_records(
     RecordsBF16,
     Selected,
     Counts,
+    PageTable,
     GatheredLatents,
     GatheredKRope,
     Indices,
     selected_row_stride,
+    page_table_row_stride,
+    table_width,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    PAGE_TOKENS: tl.constexpr,
+    USE_PAGE_TABLE: tl.constexpr,
 ):
     row = tl.program_id(0)
     column = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     inside = column < WIDTH
     count = tl.load(Counts + row)
-    record = tl.load(
+    raw_idx = tl.load(
         Selected + row.to(tl.int64) * selected_row_stride + column,
         mask=inside & (column < count),
         other=-1,
     )
-    valid = record >= 0
+    if USE_PAGE_TABLE:
+        log_valid = raw_idx >= 0
+        safe_log = tl.maximum(raw_idx, 0)
+        page_col = safe_log // PAGE_TOKENS
+        in_table = log_valid & (page_col < table_width)
+        safe_col = tl.minimum(page_col, table_width - 1).to(tl.int64)
+        phys_page = tl.load(
+            PageTable + row.to(tl.int64) * page_table_row_stride + safe_col,
+            mask=in_table,
+            other=-1,
+        )
+        valid = in_table & (phys_page >= 0)
+        record = tl.where(valid, phys_page * PAGE_TOKENS + (safe_log % PAGE_TOKENS), -1)
+    else:
+        record = raw_idx
+        valid = record >= 0
     slot = row * WIDTH + column
     tl.store(Indices + slot, tl.where(valid, slot, -1), mask=inside)
     latent, k_rope = _dequantize_glm_nsa(RecordsU8, RecordsF32, RecordsBF16, record, valid, BLOCK)
@@ -543,45 +583,17 @@ def _check_glm_nsa_attention(q_nope: torch.Tensor, q_rope: torch.Tensor, output:
         )
 
 
-class _FunctionalCakeRunner:
-    """Stateless forward launcher extracted from ``DSATrainRunner`` without holding example tensors."""
-
-    def __init__(self, runner):
-        from flashinfer.experimental.cake.cake_dsa_sparse_attention_nondet_train.cake_backend import (
-            _ffi_stream_context,
-            _pointer_operand,
+def _check_page_table(page_table: torch.Tensor, rows: int) -> None:
+    if (
+        page_table.ndim != 2
+        or page_table.dtype != torch.int32
+        or page_table.shape[0] != rows
+        or page_table.shape[1] < 1
+        or page_table.stride(1) != 1
+    ):
+        raise ValueError(
+            "SM103 GLM_NSA sparse MLA requires int32 [rows, blocks>=1] row-contiguous page_table"
         )
-
-        launch = runner.launches["fwd"]
-        self.launcher = launch.launcher
-        self.run = launch.run
-        self.grid = launch.grid
-        self.device_index = runner.device_index
-        self._ffi_stream_context = _ffi_stream_context
-        self._pointer_operand = _pointer_operand
-        self.consts = {k: v for k, v in launch.values.items() if not isinstance(v, torch.Tensor)}
-
-    def forward_out(self, q_latent, q_rope, kv_latent, k_rope, indices, topk_length, *, out, lse, o_lo):
-        idx_view, idx_offset = self._pointer_operand(indices)
-        kr_view, kr_offset = self._pointer_operand(k_rope)
-        vals = dict(
-            self.consts,
-            q_latent=q_latent,
-            q_rope=q_rope,
-            kv_latent=kv_latent,
-            k_rope=kr_view,
-            k_rope_stride=int(k_rope.stride(0)),
-            k_rope_offset=int(kr_offset),
-            indices=idx_view,
-            indices_offset=int(idx_offset),
-            idx_stride=int(indices.stride(0)),
-            topk_length=topk_length,
-            out=out,
-            lse=lse,
-            o_lo=o_lo,
-        )
-        with self._ffi_stream_context(self.device_index):
-            self.launcher(self.run, vals, self.grid)
 
 
 class _GlmNsaCakeAttention:
@@ -595,9 +607,22 @@ class _GlmNsaCakeAttention:
         rows = q_nope.shape[0]
         self.slice_rows = min(rows, slice_rows)
         self.slices = [(start, min(start + self.slice_rows, rows)) for start in range(0, rows, self.slice_rows)]
+        try:
+            from flashinfer.experimental.cake.cake_dsa_sparse_attention_nondet_train.cake_backend import (
+                dsa_train_workspace_size,
+            )
+        except ModuleNotFoundError:
+            from flashinfer.experimental.cake_dsa_train.cake_backend import dsa_train_workspace_size
+
+        width = self.slice_indices(*self.slices[0]).shape[1]
+        workspace_bytes = max(
+            dsa_train_workspace_size(count, latent_rows, width, device=q_nope.device, backward=False)
+            for count in {end - start for start, end in self.slices}
+        )
         self.specs = (
             ((latent_rows, GLM_NSA_NOPE_DIM), torch.bfloat16),
             ((latent_rows, GLM_NSA_ROPE_DIM), torch.bfloat16),
+            ((workspace_bytes,), torch.uint8),
             ((self.slice_rows, GLM_NSA_HEADS), torch.float32),
             ((self.slice_rows, GLM_NSA_HEADS, GLM_NSA_NOPE_DIM), torch.bfloat16),
         )
@@ -625,9 +650,7 @@ class _GlmNsaCakeAttention:
     def slice_indices(self, start, end):
         raise NotImplementedError
 
-    def bind(self):
-        if self.q_nope is None:
-            return
+    def prepare_slice(self, q_nope, q_rope, latents, k_rope, indices, lengths, output, lse, residual, workspace):
         try:
             from flashinfer.experimental.cake.cake_dsa_sparse_attention_nondet_train.cake_backend import (
                 prepare_dsa_train,
@@ -635,24 +658,41 @@ class _GlmNsaCakeAttention:
         except ModuleNotFoundError:
             from flashinfer.experimental.cake_dsa_train.cake_backend import prepare_dsa_train
 
-        self.latents, self.k_rope, lse, residual = self.views()
+        return prepare_dsa_train(
+            q_nope,
+            q_rope,
+            latents,
+            k_rope,
+            indices,
+            topk_length=lengths,
+            softmax_scale=self.scale,
+            out=output,
+            lse=lse,
+            o_lo=residual,
+            workspace_buffer=workspace,
+            backward=False,
+        )
+
+    def bind(self):
+        if self.q_nope is None:
+            return
+        self.latents, self.k_rope, self.forward_workspace, lse, residual = self.views()
         self.lse, self.residual = lse, residual
         self.runners = []
         for start, end in self.slices:
             count = end - start
             self.runners.append(
-                prepare_dsa_train(
+                self.prepare_slice(
                     self.q_nope[start:end],
                     self.q_rope[start:end],
                     self.latents,
                     self.k_rope,
                     self.slice_indices(start, end),
-                    topk_length=self.lengths[start:end],
-                    softmax_scale=self.scale,
-                    out=self.output[start:end],
-                    lse=lse[:count],
-                    o_lo=residual[:count],
-                    backward=False,
+                    self.lengths[start:end],
+                    self.output[start:end],
+                    lse[:count],
+                    residual[:count],
+                    self.forward_workspace,
                 )
             )
 
@@ -664,27 +704,41 @@ class _GlmNsaCakeAttention:
     def _finalize_functional(self):
         if self.q_nope is None:
             return
-        self.runners = [
-            runner.functional() if hasattr(runner, "functional") else _FunctionalCakeRunner(runner)
-            for runner in self.runners
-        ]
+        self.runners = None
         self.q_nope = self.q_rope = self.lengths = self.output = self.workspace = None
-        self.latents = self.k_rope = self.lse = self.residual = None
+        self.latents = self.k_rope = self.forward_workspace = self.lse = self.residual = None
         self._private = None
         if isinstance(self, _GatheredGlmNsaCake):
-            self.selected = self.local = None
+            self.selected = self.page_table = self.local = None
         else:
             self.positions = self.table = self.end = None
 
     def local_scratch(self, device):
-        return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype in self.specs]
+        return [torch.zeros(shape, dtype=dtype, device=device) for shape, dtype in self.specs]
 
 
 class _GatheredGlmNsaCake(_GlmNsaCakeAttention):
     """Medium/large decode batches: gather selected 656B records into BF16 latents + k_rope and run Cake."""
 
-    def __init__(self, q_nope, q_rope, records, selected, lengths, output, scale, *, session, name, workspace, examples=None):
-        self.records, self.selected = records, selected
+    def __init__(
+        self,
+        q_nope,
+        q_rope,
+        records,
+        selected,
+        lengths,
+        output,
+        scale,
+        *,
+        page_table=None,
+        page_tokens: int = GLM_NSA_PAGE_TOKENS,
+        session,
+        name,
+        workspace,
+        examples=None,
+    ):
+        self.records, self.selected, self.page_table = records, selected, page_table
+        self.use_page_table = page_table is not None
         self.width = selected.shape[1]
         slice_rows = min(q_nope.shape[0], CAKE_DECODE_ROWS)
         self.local = declaration_tensor(examples, "glm_nsa.cake.local", (slice_rows, self.width), torch.int32, q_nope.device)
@@ -700,7 +754,12 @@ class _GatheredGlmNsaCake(_GlmNsaCakeAttention):
             name=name,
             workspace=workspace,
         )
-        self.gather_options = {"WIDTH": self.width, "BLOCK": _COPY_BLOCK}
+        self.gather_options = {
+            "WIDTH": self.width,
+            "BLOCK": _COPY_BLOCK,
+            "PAGE_TOKENS": int(page_tokens),
+            "USE_PAGE_TABLE": self.use_page_table,
+        }
         start, end = self.slices[0]
         self.gather = warmup_triton(
             _gather_glm_nsa_records.fn,
@@ -716,16 +775,27 @@ class _GatheredGlmNsaCake(_GlmNsaCakeAttention):
 
     def _gather_args(self, start, end):
         rec_u8, rec_f32, rec_bf16 = self.records
+        if self.use_page_table:
+            pt_slice = self.page_table[start:end]
+            pt_stride = self.page_table.stride(0)
+            table_width = int(self.page_table.shape[1])
+        else:
+            pt_slice = self.selected[start:end]
+            pt_stride = 0
+            table_width = 1
         return (
             rec_u8,
             rec_f32,
             rec_bf16,
             self.selected[start:end],
             self.lengths[start:end],
+            pt_slice,
             self.latents,
             self.k_rope,
             self.local,
             self.selected.stride(0),
+            pt_stride,
+            table_width,
         )
 
     def _gather_grid(self, start, end):
@@ -746,35 +816,62 @@ class _GatheredGlmNsaCake(_GlmNsaCakeAttention):
             runner.forward()
 
     def run_functional(self, q_nope, q_rope, records, reads, output, scratch):
-        selected, lengths = reads
-        latents, k_rope, lse, residual, local = scratch
+        if self.use_page_table:
+            selected, lengths, page_table = reads
+            pt_stride = page_table.stride(0)
+            table_width = int(page_table.shape[1])
+        else:
+            selected, lengths = reads
+            page_table = None
+            pt_stride = 0
+            table_width = 1
+        latents, k_rope, workspace, lse, residual, local = scratch
         rec_f32 = records.view(torch.float32)
         rec_bf16 = records.view(torch.bfloat16)
-        for (start, end), runner in zip(self.slices, self.runners, strict=True):
+        for start, end in self.slices:
+            pt_slice = page_table[start:end] if page_table is not None else selected[start:end]
             launch_triton(
                 _gather_glm_nsa_records,
                 self.gather,
-                (rec_u8 := records, rec_f32, rec_bf16, selected[start:end], lengths[start:end], latents, k_rope, local, selected.stride(0)),
+                (
+                    records,
+                    rec_f32,
+                    rec_bf16,
+                    selected[start:end],
+                    lengths[start:end],
+                    pt_slice,
+                    latents,
+                    k_rope,
+                    local,
+                    selected.stride(0),
+                    pt_stride,
+                    table_width,
+                ),
                 self._gather_grid(start, end),
                 **self.gather_options,
             )
-            _ = rec_u8
             count = end - start
-            runner.forward_out(
+            self.prepare_slice(
                 q_nope[start:end],
                 q_rope[start:end],
                 latents,
                 k_rope,
                 local[:count],
                 lengths[start:end],
-                out=output[start:end],
-                lse=lse[:count],
-                o_lo=residual[:count],
-            )
+                output[start:end],
+                lse[:count],
+                residual[:count],
+                workspace,
+            ).forward()
 
 
 class Sm103GlmNsaSparseMLA:
-    """Sparse MLA on SM103 over 656-byte GLM_NSA records (BF16 q_nope [R, 64, 512] + BF16 q_rope [R, 64, 64])."""
+    """Sparse MLA on SM103 over 656-byte GLM_NSA records (BF16 q_nope [R, 64, 512] + BF16 q_rope [R, 64, 64]).
+
+    When ``page_table`` (int32 ``[rows, blocks]``) is supplied, ``selected`` carries logical token positions
+    and logical-to-physical page-table remapping executes fused inside the Triton decode/gather kernels.
+    When ``page_table`` is ``None``, ``selected`` carries physical record indices directly.
+    """
 
     def __init__(
         self,
@@ -787,6 +884,8 @@ class Sm103GlmNsaSparseMLA:
         output: torch.Tensor,
         *,
         softmax_scale: float = 0.0625,
+        page_table: torch.Tensor | None = None,
+        page_tokens: int = GLM_NSA_PAGE_TOKENS,
         session,
         name: str,
         workspace,
@@ -797,8 +896,12 @@ class Sm103GlmNsaSparseMLA:
         _check_glm_nsa_attention(q_nope, q_rope, output, selected_lengths)
         if selected.dtype != torch.int32 or selected.shape[0] != rows or selected.stride(1) != 1:
             raise ValueError("SM103 GLM_NSA sparse MLA requires int32 [rows, width] selections")
+        if page_table is not None:
+            _check_page_table(page_table, rows)
         self.q_nope, self.q_rope = q_nope, q_rope
         self.selected, self.counts, self.output = selected, selected_lengths, output
+        self.page_table = page_table
+        self.use_page_table = page_table is not None
         self.records = _records_656(cache)
         self.cake = None
         if rows > TRITON_ROWS:
@@ -810,6 +913,8 @@ class Sm103GlmNsaSparseMLA:
                 selected_lengths,
                 output,
                 float(softmax_scale),
+                page_table=page_table,
+                page_tokens=int(page_tokens),
                 session=session,
                 name=name,
                 workspace=workspace,
@@ -825,6 +930,8 @@ class Sm103GlmNsaSparseMLA:
             "BLOCK_H": _BLOCK_H,
             "BLOCK_N": _BLOCK_N,
             "SPLITS": self.splits,
+            "PAGE_TOKENS": int(page_tokens),
+            "USE_PAGE_TABLE": self.use_page_table,
         }
         self.grid = (rows, triton.cdiv(heads, _BLOCK_H), self.splits)
         self.partial = declaration_tensor(examples, "glm_nsa.mla.partial", (PARTIAL_ROWS, heads, GLM_NSA_NOPE_DIM), torch.float32, q_nope.device)
@@ -854,6 +961,10 @@ class Sm103GlmNsaSparseMLA:
     def _bind_triton(self):
         qn, qr, s, o = self.q_nope, self.q_rope, self.selected, self.output
         rec_u8, rec_f32, rec_bf16 = self.records
+        if self.use_page_table:
+            pt, pt_stride, table_width = self.page_table, self.page_table.stride(0), int(self.page_table.shape[1])
+        else:
+            pt, pt_stride, table_width = s, 0, 1
         self.args = (
             qn,
             qr,
@@ -862,6 +973,7 @@ class Sm103GlmNsaSparseMLA:
             rec_bf16,
             s,
             self.counts,
+            pt,
             o,
             self.partial,
             self.partial_lse,
@@ -870,6 +982,8 @@ class Sm103GlmNsaSparseMLA:
             qr.stride(0),
             qr.stride(1),
             s.stride(0),
+            pt_stride,
+            table_width,
             o.stride(0),
             o.stride(1),
         )
@@ -891,28 +1005,51 @@ class Sm103GlmNsaSparseMLA:
         return self
 
     def _release_examples(self):
-        self.q_nope = self.q_rope = self.selected = self.counts = self.output = None
+        self.q_nope = self.q_rope = self.selected = self.counts = self.output = self.page_table = None
         self.args = self.partial = self.partial_lse = self.merge_args = None
 
-    def __call__(self, q_nope=None, q_rope=None, selected=None, cache_lengths=None, selected_lengths=None, *, cache=None):
+    def __call__(
+        self,
+        q_nope=None,
+        q_rope=None,
+        selected=None,
+        cache_lengths=None,
+        selected_lengths=None,
+        *,
+        page_table=None,
+        cache=None,
+    ):
         del cache_lengths
         if self.q_nope is None:
+            rows = self.output_shape[0]
+            if self.use_page_table:
+                if page_table is None:
+                    raise ValueError("paged Sm103GlmNsaSparseMLA requires page_table at call time")
+                _check_page_table(page_table, rows)
+            elif page_table is not None:
+                raise ValueError("physical-slot Sm103GlmNsaSparseMLA cannot accept page_table at call time")
             records = self.records if cache is None else _records_656(cache)
             output = torch.zeros(self.output_shape, dtype=torch.bfloat16, device=q_nope.device)
             if self.cake is not None:
                 scratch = self.cake.local_scratch(q_nope.device)
                 scratch.append(torch.empty((self.cake.slice_rows, self.cake.width), dtype=torch.int32, device=q_nope.device))
-                _cake_glm_nsa(q_nope, q_rope, records[0], [selected, selected_lengths], output, scratch, self.cake.handle)
+                reads = [selected, selected_lengths, page_table] if self.use_page_table else [selected, selected_lengths]
+                _cake_glm_nsa(q_nope, q_rope, records[0], reads, output, scratch, self.cake.handle)
                 return output
             rows, heads, dim = self.output_shape
             partial = torch.empty((self.splits * rows, heads, dim), dtype=torch.float32, device=q_nope.device)
             lse = torch.empty((self.splits * rows, heads), dtype=torch.float32, device=q_nope.device)
+            if self.use_page_table:
+                pt, pt_stride, table_width = page_table, page_table.stride(0), int(page_table.shape[1])
+            else:
+                pt, pt_stride, table_width = selected, 0, 1
             args = (
                 q_nope,
                 q_rope,
                 *records,
                 selected,
                 selected_lengths,
+                pt,
                 output,
                 partial,
                 lse,
@@ -921,6 +1058,8 @@ class Sm103GlmNsaSparseMLA:
                 q_rope.stride(0),
                 q_rope.stride(1),
                 selected.stride(0),
+                pt_stride,
+                table_width,
                 output.stride(0),
                 output.stride(1),
             )
@@ -935,13 +1074,21 @@ class Sm103GlmNsaSparseMLA:
                 )
             return output
         if self.cake is not None:
+            reads = [self.selected, self.counts, self.page_table] if self.use_page_table else [self.selected, self.counts]
             _cake_glm_nsa(
                 self.q_nope,
                 self.q_rope,
                 self.records[0],
-                [self.selected, self.counts],
+                reads,
                 self.output,
-                [self.cake.latents, self.cake.k_rope, self.cake.lse, self.cake.residual, self.cake.local],
+                [
+                    self.cake.latents,
+                    self.cake.k_rope,
+                    self.cake.forward_workspace,
+                    self.cake.lse,
+                    self.cake.residual,
+                    self.cake.local,
+                ],
                 self.cake.handle,
             )
             return self.output
@@ -1026,7 +1173,7 @@ class Sm103GlmNsaPrefillSparseMLA(_GlmNsaCakeAttention):
 
     def run_functional(self, q_nope, q_rope, records, reads, output, scratch):
         positions, lengths, table, end = reads
-        latents, k_rope, lse, residual = scratch
+        latents, k_rope, workspace, lse, residual = scratch
         launch_triton(
             _pull_glm_nsa_context,
             self.pull,
@@ -1034,19 +1181,20 @@ class Sm103GlmNsaPrefillSparseMLA(_GlmNsaCakeAttention):
             self.pull_grid,
             **self.pull_options,
         )
-        for (start, stop), runner in zip(self.slices, self.runners, strict=True):
+        for start, stop in self.slices:
             count = stop - start
-            runner.forward_out(
+            self.prepare_slice(
                 q_nope[start:stop],
                 q_rope[start:stop],
                 latents,
                 k_rope,
                 positions[start:stop],
                 lengths[start:stop],
-                out=output[start:stop],
-                lse=lse[:count],
-                o_lo=residual[:count],
-            )
+                output[start:stop],
+                lse[:count],
+                residual[:count],
+                workspace,
+            ).forward()
 
     def __call__(self, q_nope=None, q_rope=None, positions=None, selected_lengths=None, table=None, end=None, *, cache=None):
         if self.q_nope is None:
@@ -1068,7 +1216,7 @@ class Sm103GlmNsaPrefillSparseMLA(_GlmNsaCakeAttention):
             self.records[0],
             [self.positions, self.lengths, self.table, self.end],
             self.output,
-            [self.latents, self.k_rope, self.lse, self.residual],
+            [self.latents, self.k_rope, self.forward_workspace, self.lse, self.residual],
             self.handle,
         )
         return self.output

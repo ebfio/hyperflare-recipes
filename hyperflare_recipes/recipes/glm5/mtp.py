@@ -33,7 +33,6 @@ from ignition.components.sampling import PreparedSampling
 from ignition.components.state import gather_rows, save_hidden, scatter_rows
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.scratch import bind_scratch
-from ignition.preparation.tuning import register_finalizer
 
 from .attention import PreparedGlm5Attention, token_slots_from_pages
 from .config import PAGE_TOKENS
@@ -42,10 +41,9 @@ from .pool import ContinuationPool
 from .weights import Rank0ModelWeights
 
 
-def map_logical_topk_to_draft_slots(
+def prepare_draft_logical_topk(
     saved_logical: torch.Tensor,
     saved_lengths: torch.Tensor,
-    draft_page_table: torch.Tensor,
     positions: torch.Tensor,
     *,
     step_idx: int,
@@ -54,9 +52,8 @@ def map_logical_topk_to_draft_slots(
     """Prepare deduplicated logical top-k positions for L=78 MTP draft proposal at ``step_idx``.
 
     Returns logical ``(selected_indices [rows, topk], selected_lengths [rows])``;
-    ``PreparedGlm5Attention`` maps logical positions through ``draft_page_tables`` into physical slots.
+    ``PreparedGlm5Attention`` maps logical positions through ``draft_page_tables`` inside MLA kernels.
     """
-    del draft_page_table
     rows = saved_logical.shape[0]
     device = saved_logical.device
     logical = saved_logical.clone()
@@ -248,8 +245,6 @@ class PreparedGlm5MTP:
                 activation_mode=head_activation_mode,
                 workspace=workspace,
             ).functional(session=session)
-
-        register_finalizer(session, lambda: None)
 
     def _fuse_inputs(
         self,
@@ -761,10 +756,9 @@ class PreparedSpeculativeRound:
             pos_i = torch.where(proposing, before - 1 + i, -1)
             shared_sel = None
             if saved_logical is not None:
-                shared_sel = map_logical_topk_to_draft_slots(
+                shared_sel = prepare_draft_logical_topk(
                     saved_logical,
                     saved_lengths,
-                    row_draft_tables,
                     pos_i,
                     step_idx=i,
                     topk=o.weights.config.index_topk,
