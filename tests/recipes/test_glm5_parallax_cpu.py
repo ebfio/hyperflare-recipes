@@ -829,6 +829,9 @@ def test_sm103_dflash2_gqa_reference_and_bounds():
 def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypatch):
     sig = inspect.signature(mega_mod.PreparedKuiperMegaMoE.forward)
     assert "padding" in sig.parameters
+    assert "mailbox_slab" not in sig.parameters
+    assert not hasattr(mega_mod, "KuiperMegaMailboxLayout")
+    assert not hasattr(mega_mod, "PEER_LAYERS")
 
     # FakeTensorMode validates padding shape and dtype without requiring CUDA.
     with FakeTensorMode():
@@ -839,20 +842,20 @@ def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypa
         live = torch.empty((mega_mod.GLM53_EXPERTS,), dtype=torch.int32)
         pad_ok = torch.empty((4,), dtype=torch.uint8)
         out = torch.ops.flare.glm53_nvfp4_megamoe(
-            1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, None, None, pad_ok, True, False
+            1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, pad_ok, True
         )
         assert out.shape == x.shape and out.dtype == torch.bfloat16
 
         pad_bad_len = torch.empty((3,), dtype=torch.uint8)
         with pytest.raises(ValueError, match="padding must be 1D"):
             torch.ops.flare.glm53_nvfp4_megamoe(
-                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, None, None, pad_bad_len, True, False
+                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, pad_bad_len, True
             )
 
         pad_bad_dtype = torch.empty((4,), dtype=torch.int32)
         with pytest.raises(ValueError, match="padding must be uint8 or bool"):
             torch.ops.flare.glm53_nvfp4_megamoe(
-                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, None, None, pad_bad_dtype, True, False
+                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, pad_bad_dtype, True
             )
 
     # resolve_nvcc honors CUDA_HOME without hardcoding /usr/local/cuda/bin/nvcc.
@@ -1059,7 +1062,6 @@ def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
         PreparedKuiperMegaMoE=_FakeMegaMoE,
     )
     monkeypatch.setattr(three_tier_moe, "_import_kuiper_megamoe", lambda: fake_mega_mod)
-    monkeypatch.setattr(three_tier_moe, "register_finalizer", lambda *a, **kw: None)
     monkeypatch.setattr(glm5_decoder, "register_finalizer", lambda *a, **kw: None)
     monkeypatch.setattr(glm5_decoder, "PreparedGlm5Attention", lambda *a, **kw: SimpleNamespace())
     monkeypatch.setattr(glm5_decoder, "PreparedEmbedding", _NoopFunctional)
@@ -1135,11 +1137,6 @@ def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
                 tier1_hbm=trt,
                 tier3_grace=GraceTier3Experts(
                     cute=None,
-                    trtllm_input_global_scale=trt.input_global_scale,
-                    trtllm_output1_scale=trt.output1_scale,
-                    trtllm_output1_gate_scale=trt.output1_gate_scale,
-                    trtllm_output2_scale=trt.output2_scale,
-                    trtllm_gate_alpha=trt.gate_alpha,
                     trtllm=trt,
                     grace_preformatted_trtllm=True,
                 ),
@@ -1547,3 +1544,323 @@ def test_glm5_parameters_rejects_zero_hbm_and_no_b12x_env():
         bad.validate(ParameterContext(world_size=1))
 
     assert dict(RECIPE.b12x_environment) == {}
+
+
+def test_glm5_weight_declaration_hygiene_and_grace_cute_persistent_false(monkeypatch):
+    """Regression tests for Round 5 SF1 (Grace CuTe persistent=False) and SF4 (weight declaration hygiene)."""
+    import sys
+
+    from hyperflare_recipes.components import moe_sm103
+    from hyperflare_recipes.components.three_tier_moe import (
+        GraceTier3Experts,
+        KuiperDynamicTier,
+        build_grace_cute_w4a16_experts,
+    )
+    from hyperflare_recipes.components.weights import MLPWeights
+    from hyperflare_recipes.recipes.glm5.weights import (
+        Glm5LayerWeights,
+        Glm5MTPWeights,
+        Rank0ModelWeights,
+        ThreeTierMoEWeights,
+    )
+    from ignition.preparation.rebuild_manifest import declare_weights, weight_payload_declaration
+
+    # 1) SF4: KuiperDynamicTier excludes mutable mover residency state & routing map; GraceTier3Experts has zero duplicate views.
+    def _make_trt(n: int) -> moe_sm103.TrtllmNvfp4Experts:
+        return moe_sm103.TrtllmNvfp4Experts(
+            w13=torch.zeros((n, 4, 4), dtype=torch.uint8),
+            w13_scale=torch.zeros((n, 4, 4), dtype=torch.uint8),
+            w2=torch.zeros((n, 4, 4), dtype=torch.uint8),
+            w2_scale=torch.zeros((n, 4, 4), dtype=torch.uint8),
+            input_global_scale=torch.ones((1,), dtype=torch.float32),
+            output1_scale=torch.ones((n,), dtype=torch.float32),
+            output1_gate_scale=torch.ones((n,), dtype=torch.float32),
+            output2_scale=torch.ones((n,), dtype=torch.float32),
+            gate_alpha=torch.ones((n,), dtype=torch.float32),
+            gate_beta=None,
+            clamp_limit=None,
+        )
+
+    trt_hbm = _make_trt(4)
+    trt_grace = _make_trt(4)
+    dyn = KuiperDynamicTier(
+        global_to_r0_map=torch.arange(8, dtype=torch.int32),
+        live_slot_map=torch.arange(8, dtype=torch.int32),
+        slot_owner=torch.arange(4, dtype=torch.int32),
+        layer_epoch=torch.zeros((1,), dtype=torch.int32),
+        host_scalars=torch.ones((4, 4), dtype=torch.float32),
+        host_planes=(trt_grace.w13, trt_grace.w13_scale, trt_grace.w2, trt_grace.w2_scale),
+        plane_row_bytes=(16, 16, 16, 16),
+        num_r0_experts=8,
+        num_hbm_slots=4,
+        num_host_experts=4,
+        max_cold=4,
+    )
+    moe_target = ThreeTierMoEWeights(
+        router=torch.zeros((8, 16), dtype=torch.bfloat16),
+        correction_bias=torch.zeros((8,), dtype=torch.float32),
+        shared=MLPWeights(
+            gate_up=torch.zeros((32, 16), dtype=torch.bfloat16),
+            down=torch.zeros((16, 16), dtype=torch.bfloat16),
+        ),
+        shared_intermediate_size=16,
+        tier1_hbm=trt_hbm,
+        tier3_grace=GraceTier3Experts(cute=None, trtllm=trt_grace, grace_preformatted_trtllm=True),
+        tier_maps=(
+            torch.zeros((8,), dtype=torch.int32),
+            torch.zeros((8,), dtype=torch.int32),
+            torch.zeros((8,), dtype=torch.int32),
+        ),
+        placement=SimpleNamespace(),
+        dynamic_tier=dyn,
+    )
+    cute_mtp = moe_sm103.CuteW4A16Experts(
+        w13=torch.zeros((2, 4, 4), dtype=torch.uint8),
+        w13_scale=torch.zeros((2, 4, 4), dtype=torch.uint8),
+        w13_alpha=torch.ones((2,), dtype=torch.float32),
+        w2=torch.zeros((2, 4, 4), dtype=torch.uint8),
+        w2_scale=torch.zeros((2, 4, 4), dtype=torch.uint8),
+        w2_alpha=torch.ones((2,), dtype=torch.float32),
+        scale_storage=(torch.zeros((2, 4, 4), dtype=torch.uint8), torch.zeros((2, 4, 4), dtype=torch.uint8)),
+        swiglu_limit=None,
+    )
+    mtp_moe = ThreeTierMoEWeights(
+        router=torch.zeros((8, 16), dtype=torch.bfloat16),
+        correction_bias=torch.zeros((8,), dtype=torch.float32),
+        shared=MLPWeights(
+            gate_up=torch.zeros((32, 16), dtype=torch.bfloat16),
+            down=torch.zeros((16, 16), dtype=torch.bfloat16),
+        ),
+        shared_intermediate_size=16,
+        tier1_hbm=_make_trt(2),
+        tier3_grace=GraceTier3Experts(
+            cute=cute_mtp,
+            trtllm_input_global_scale=torch.ones((1,), dtype=torch.float32),
+            trtllm_output1_scale=torch.ones((2,), dtype=torch.float32),
+            trtllm_output1_gate_scale=torch.ones((2,), dtype=torch.float32),
+            trtllm_output2_scale=torch.ones((2,), dtype=torch.float32),
+            trtllm_gate_alpha=torch.ones((2,), dtype=torch.float32),
+            trtllm=None,
+            grace_preformatted_trtllm=False,
+        ),
+        tier_maps=(
+            torch.zeros((8,), dtype=torch.int32),
+            torch.zeros((8,), dtype=torch.int32),
+            torch.zeros((8,), dtype=torch.int32),
+        ),
+        placement=SimpleNamespace(),
+        dynamic_tier=None,
+    )
+    dense_layer = Glm5LayerWeights(
+        attention={"q_a_proj": torch.zeros((8, 16), dtype=torch.bfloat16)},
+        mlp=MLPWeights(
+            gate_up=torch.zeros((32, 16), dtype=torch.bfloat16),
+            down=torch.zeros((16, 16), dtype=torch.bfloat16),
+        ),
+        residual={"input_layernorm.weight": torch.ones((16,), dtype=torch.bfloat16)},
+    )
+    moe_layer = Glm5LayerWeights(
+        attention={"q_a_proj": torch.zeros((8, 16), dtype=torch.bfloat16)},
+        mlp=moe_target,
+        residual={"input_layernorm.weight": torch.ones((16,), dtype=torch.bfloat16)},
+    )
+    mtp_weights = Glm5MTPWeights(
+        attention={"q_a_proj": torch.zeros((8, 16), dtype=torch.bfloat16)},
+        mlp=mtp_moe,
+        tensors={"eh_proj": torch.zeros((16, 32), dtype=torch.bfloat16)},
+        has_indexer_weights=False,
+    )
+    model_weights = Rank0ModelWeights(
+        config=SimpleNamespace(),
+        shard=SimpleNamespace(rank=0, world_size=1),
+        embedding=torch.zeros((16, 16), dtype=torch.bfloat16),
+        norm=torch.ones((16,), dtype=torch.bfloat16),
+        head=torch.zeros((16, 16), dtype=torch.bfloat16),
+        layers=(dense_layer, moe_layer),
+        mtp=mtp_weights,
+        placement=SimpleNamespace(),
+        allocated_bytes=0,
+        draft=None,
+    )
+    declaration = declare_weights(
+        model_weights,
+        components={"embedding": "embedding", "norm": "norm", "head": "head", "mtp": "mtp", "draft": "draft"},
+    )
+    payload = weight_payload_declaration(declaration)
+    views = payload["views"]
+    addrs_and_shapes = [(v["address"], tuple(v["shape"])) for v in views]
+    assert len(addrs_and_shapes) == len(set(addrs_and_shapes)), "duplicate weight views emitted without alias"
+
+    declared_ptrs = {v["address"] for v in views}
+    for mutable_t in (dyn.global_to_r0_map, dyn.live_slot_map, dyn.slot_owner, dyn.layer_epoch):
+        assert mutable_t.data_ptr() not in declared_ptrs
+    assert dyn.host_scalars.data_ptr() in declared_ptrs
+    for trt_scale in (
+        trt_grace.input_global_scale,
+        trt_grace.output1_scale,
+        trt_grace.output1_gate_scale,
+        trt_grace.output2_scale,
+        trt_grace.gate_alpha,
+    ):
+        matches = [v["name"] for v in views if v["address"] == trt_scale.data_ptr()]
+        assert len(matches) == 1 and ".tier3_grace.trtllm." in matches[0], matches
+
+    # 2) SF1: build_grace_cute_w4a16_experts passes persistent=False and only persists tiny alpha vectors.
+    seen_persistent: list[bool] = []
+    persisted_shapes: list[tuple[int, ...]] = []
+
+    def _fake_prepare_cute(w13, s13, w2, s2, w13_g, w2_g, *, swiglu_limit=None, persistent=True):
+        del swiglu_limit
+        seen_persistent.append(bool(persistent))
+        return moe_sm103.CuteW4A16Experts(
+            w13=w13,
+            w13_scale=s13,
+            w13_alpha=w13_g.clone(),
+            w2=w2,
+            w2_scale=s2,
+            w2_alpha=w2_g.clone(),
+            scale_storage=(s13.clone(), s2.clone()),
+            swiglu_limit=None,
+        )
+
+    def _spy_persistent_copy(t: torch.Tensor) -> torch.Tensor:
+        persisted_shapes.append(tuple(t.shape))
+        return t.clone()
+
+    import types
+
+    fake_cute_utils = types.ModuleType("flashinfer.cute_dsl.utils")
+    fake_cute_utils.convert_sf_to_mma_layout = lambda t, **_kw: t
+    fake_cute_dsl = types.ModuleType("flashinfer.cute_dsl")
+    fake_cute_dsl.__path__ = []
+    fake_cute_dsl.utils = fake_cute_utils
+    if "flashinfer" not in sys.modules:
+        fake_fi = types.ModuleType("flashinfer")
+        fake_fi.__path__ = []
+        fake_fi.cute_dsl = fake_cute_dsl
+        monkeypatch.setitem(sys.modules, "flashinfer", fake_fi)
+    else:
+        monkeypatch.setattr(sys.modules["flashinfer"], "cute_dsl", fake_cute_dsl, raising=False)
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl", fake_cute_dsl)
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.utils", fake_cute_utils)
+    monkeypatch.setattr(moe_sm103, "prepare_cute_w4a16_experts", _fake_prepare_cute)
+    monkeypatch.setattr(three_tier_moe, "persistent_copy", _spy_persistent_copy)
+    monkeypatch.setattr(three_tier_moe.torch.cuda, "synchronize", lambda _d=None: None)
+
+    e, h, inter = 2, 64, 128
+    host_allocs: list[tuple[str, tuple[int, ...]]] = []
+
+    def _fake_host_alloc(name, shape, dtype):
+        host_allocs.append((name, shape))
+        return SimpleNamespace(device_view=torch.zeros(shape, dtype=dtype))
+
+    grace = build_grace_cute_w4a16_experts(
+        torch.zeros((e, 2 * inter, h // 2), dtype=torch.uint8),
+        torch.zeros((e, 2 * inter, h // 16), dtype=torch.uint8),
+        torch.zeros((e, h, inter // 2), dtype=torch.uint8),
+        torch.zeros((e, h, inter // 16), dtype=torch.uint8),
+        (torch.ones((e,)), torch.ones((e,)), torch.ones((e,)), torch.ones((e,))),
+        host_allocator=_fake_host_alloc,
+        layer_name="layer78",
+        device=torch.device("cpu"),
+    )
+    assert seen_persistent == [False]
+    assert len(host_allocs) == 1 and host_allocs[0][0] == "layer78.grace_experts"
+    # Only small [e] / [1] scalar vectors are persisted in HBM (2 alphas + 5 trtllm scalar vectors), never 3D scale planes.
+    assert all(len(shape) == 1 for shape in persisted_shapes)
+    assert grace.cute is not None and grace.trtllm is None
+
+
+def test_round5_prefill_custom_ops_mutates_args_and_cleanups():
+    """Regression tests for Round 5 SF2/SF3/SF5/S1/S3/N1 contracts."""
+    from hyperflare_recipes.components import glm_nsa_mla_sm103, sparse_mla_sm103
+    from hyperflare_recipes.recipes.glm5 import mtp as glm5_mtp
+
+    # SF3: parallax_prefill_* custom ops declare all mutated stager/mover tensors in schema & pass FakeTensorMode.
+    for op_name, expected_mutated in (
+        ("parallax_prefill_pre_attn", {"w13", "w13_scale", "w2", "w2_scale", "queue_header", "order_token"}),
+        (
+            "parallax_prefill_delta_remap",
+            {
+                "w13",
+                "w13_scale",
+                "w2",
+                "w2_scale",
+                "output1_scale",
+                "output1_gate_scale",
+                "output2_scale",
+                "gate_alpha",
+                "layer_epoch",
+                "queue_header",
+                "order_token",
+                "t1_ids",
+                "t1_w",
+                "t3_ids",
+                "t3_w",
+            },
+        ),
+        (
+            "parallax_prefill_exit_and_wait",
+            {"w13", "w13_scale", "w2", "w2_scale", "layer_epoch", "queue_header", "order_token"},
+        ),
+    ):
+        schema = getattr(torch.ops.flare, op_name).default._schema
+        mutated = {arg.name for arg in schema.arguments if arg.alias_info is not None and arg.alias_info.is_write}
+        assert mutated == expected_mutated, f"{op_name}: {mutated} != {expected_mutated}"
+
+    with FakeTensorMode():
+        arena = torch.empty((1024,), dtype=torch.uint8)
+        w13 = arena[0:256].view((4, 8, 8))
+        s13 = arena[256:320].view(torch.float8_e4m3fn).view((4, 8, 2))
+        w2 = arena[512:640].view((4, 8, 4))
+        s2 = arena[768:800].view(torch.float8_e4m3fn).view((4, 8, 1))
+        sc1 = torch.empty((4,), dtype=torch.float32)
+        sc2 = torch.empty((4,), dtype=torch.float32)
+        sc3 = torch.empty((4,), dtype=torch.float32)
+        sc4 = torch.empty((4,), dtype=torch.float32)
+        ep = torch.empty((1,), dtype=torch.int32)
+        qhdr = torch.empty((64,), dtype=torch.uint8)
+        tok = torch.empty((1,), dtype=torch.int32)
+        ids = torch.empty((4, 8), dtype=torch.int32)
+        rw = torch.empty((4, 8), dtype=torch.float32)
+        t1_ids = torch.empty((4, 8), dtype=torch.int32)
+        t1_w = torch.empty((4, 8), dtype=torch.float32)
+        t3_ids = torch.empty((4, 8), dtype=torch.int32)
+        t3_w = torch.empty((4, 8), dtype=torch.float32)
+        dep = torch.empty((4, 16), dtype=torch.bfloat16)
+        torch.ops.flare.parallax_prefill_pre_attn(ids, w13, s13, w2, s2, qhdr, tok, 1, 3, 256)
+        torch.ops.flare.parallax_prefill_pre_attn(ids, w13, s13, w2, s2, None, tok, 1, 3, 256)
+        torch.ops.flare.parallax_prefill_delta_remap(
+            ids, rw, w13, s13, w2, s2, sc1, sc2, sc3, sc4, ep, qhdr, tok, t1_ids, t1_w, t3_ids, t3_w, 1, 3, 256, True
+        )
+        torch.ops.flare.parallax_prefill_exit_and_wait(dep, w13, s13, w2, s2, ep, qhdr, tok, 1, 3, True)
+        torch.ops.flare.parallax_prefill_exit_and_wait(dep, w13, s13, w2, s2, ep, None, tok, 1, 3, False)
+
+    # SF5: no _FunctionalCakeRunner or underscore-private FlashInfer Cake imports in glm_nsa_mla_sm103.
+    assert not hasattr(glm_nsa_mla_sm103, "_FunctionalCakeRunner")
+    mla_src = inspect.getsource(glm_nsa_mla_sm103)
+    assert "_ffi_stream_context" not in mla_src and "_pointer_operand" not in mla_src
+
+    # SF2 Option B: Sm103GlmNsaSparseMLA exposes page_table and validates page_table contract.
+    assert "page_table" in inspect.signature(glm_nsa_mla_sm103.Sm103GlmNsaSparseMLA.__init__).parameters
+    assert "page_table" in inspect.signature(glm_nsa_mla_sm103.Sm103GlmNsaSparseMLA.__call__).parameters
+    glm_nsa_mla_sm103._check_page_table(torch.zeros((4, 2), dtype=torch.int32), 4)
+    with pytest.raises(ValueError, match="page_table"):
+        glm_nsa_mla_sm103._check_page_table(torch.zeros((4, 0), dtype=torch.int32), 4)
+    with pytest.raises(ValueError, match="page_table"):
+        glm_nsa_mla_sm103._check_page_table(torch.zeros((3, 2), dtype=torch.int32), 4)
+
+    # S1: unused __getattr__ re-export shim removed from shared sparse_mla_sm103.
+    assert not hasattr(sparse_mla_sm103, "__getattr__")
+    assert not hasattr(sparse_mla_sm103, "Sm103GlmNsaSparseMLA")
+
+    # S3 + N1: redundant wrapper removed, helper renamed without unused draft_page_table param.
+    assert not hasattr(three_tier_moe, "prepare_transient_trtllm_nvfp4_experts")
+    assert not hasattr(glm5_mtp, "map_logical_topk_to_draft_slots")
+    sig_topk = inspect.signature(glm5_mtp.prepare_draft_logical_topk)
+    assert "draft_page_table" not in sig_topk.parameters
+    saved_log = torch.tensor([[0, 1, 2, -1]], dtype=torch.int32)
+    saved_len = torch.tensor([3], dtype=torch.int32)
+    pos = torch.tensor([3], dtype=torch.int32)
+    out_log, out_len = glm5_mtp.prepare_draft_logical_topk(saved_log, saved_len, pos, step_idx=0, topk=4)
+    assert out_log.tolist() == [[0, 1, 2, 3]] and out_len.tolist() == [4]

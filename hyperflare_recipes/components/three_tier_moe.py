@@ -31,7 +31,6 @@ from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import register_finalizer
 
 DEFAULT_TP1_PARALLAX_COUNTS = (134, 0, 122)  # Single-GPU GB300 TP1 Parallax: 134 HBM + 122 Grace C2C
 DECODE_DIRECT_C2C_MAX_TOKENS = 64
@@ -881,13 +880,7 @@ def build_sparse_host_row_mapping(
     )
 
 
-@weight_container((
-    "global_to_r0_map",
-    "live_slot_map",
-    "slot_owner",
-    "layer_epoch",
-    "host_scalars",
-))
+@weight_container(("host_scalars",))
 @dataclass(eq=False)
 class KuiperDynamicTier:
     """Per-layer Stage 2 / TP1 Parallax dynamic HBM/Grace residency tables for one Rank-0 MoE layer.
@@ -963,11 +956,11 @@ class GraceTier3Experts:
     """
 
     cute: object | None  # CuteW4A16Experts backed by CoreStorage.host_allocate(..., shared=False)
-    trtllm_input_global_scale: torch.Tensor
-    trtllm_output1_scale: torch.Tensor
-    trtllm_output1_gate_scale: torch.Tensor
-    trtllm_output2_scale: torch.Tensor
-    trtllm_gate_alpha: torch.Tensor
+    trtllm_input_global_scale: torch.Tensor | None = None
+    trtllm_output1_scale: torch.Tensor | None = None
+    trtllm_output1_gate_scale: torch.Tensor | None = None
+    trtllm_output2_scale: torch.Tensor | None = None
+    trtllm_gate_alpha: torch.Tensor | None = None
     trtllm: object | None = None  # TrtllmNvfp4Experts backed directly by CoreStorage.host_allocate(..., shared=False)
     grace_preformatted_trtllm: bool = False
 
@@ -1016,7 +1009,7 @@ def build_grace_cute_w4a16_experts(
     from hyperflare_recipes.components.moe_sm103 import CuteW4A16Experts, prepare_cute_w4a16_experts
 
     w13_g, w2_g, a1, a2 = scale_vectors
-    temp_cute = prepare_cute_w4a16_experts(w13_gpu, s13_gpu, w2_gpu, s2_gpu, w13_g, w2_g)
+    temp_cute = prepare_cute_w4a16_experts(w13_gpu, s13_gpu, w2_gpu, s2_gpu, w13_g, w2_g, persistent=False)
     storage13_gpu, storage2_gpu = temp_cute.scale_storage
     experts, rows13, cols13 = temp_cute.w13.shape
     hidden = temp_cute.w2.shape[1]
@@ -1052,7 +1045,9 @@ def build_grace_cute_w4a16_experts(
     c2c_s2.copy_(storage2_gpu)
     torch.cuda.synchronize(device)
 
-    for t in (c2c_w13, c2c_w2, c2c_s13, c2c_s2, temp_cute.w13_alpha, temp_cute.w2_alpha):
+    w13_alpha_hbm = persistent_copy(temp_cute.w13_alpha)
+    w2_alpha_hbm = persistent_copy(temp_cute.w2_alpha)
+    for t in (c2c_w13, c2c_w2, c2c_s13, c2c_s2, w13_alpha_hbm, w2_alpha_hbm):
         record_numeric_tensor(t)
 
     grace_cute = CuteW4A16Experts(
@@ -1060,12 +1055,12 @@ def build_grace_cute_w4a16_experts(
         w13_scale=convert_sf_to_mma_layout(
             c2c_s13.view(-1), m=2 * intermediate, k=hidden, num_groups=experts, sf_vec_size=16
         ),
-        w13_alpha=temp_cute.w13_alpha,
+        w13_alpha=w13_alpha_hbm,
         w2=c2c_w2,
         w2_scale=convert_sf_to_mma_layout(
             c2c_s2.view(-1), m=hidden, k=intermediate, num_groups=experts, sf_vec_size=16
         ),
-        w2_alpha=temp_cute.w2_alpha,
+        w2_alpha=w2_alpha_hbm,
         scale_storage=(c2c_s13, c2c_s2),
         swiglu_limit=None,
     )
@@ -1091,13 +1086,6 @@ def build_grace_cute_w4a16_experts(
         trtllm=None,
         grace_preformatted_trtllm=False,
     )
-
-
-def prepare_transient_trtllm_nvfp4_experts(w13, s13, w2, s2, scale_vectors):
-    """Delegate to ``moe_sm103.prepare_trtllm_nvfp4_experts(..., persistent=False)``."""
-    from hyperflare_recipes.components.moe_sm103 import prepare_trtllm_nvfp4_experts
-
-    return prepare_trtllm_nvfp4_experts(w13, s13, w2, s2, scale_vectors, persistent=False)
 
 
 def build_grace_trtllm_nvfp4_experts_from_parts(
@@ -1211,11 +1199,6 @@ def build_grace_trtllm_nvfp4_experts_from_parts(
     )
     return GraceTier3Experts(
         cute=None,
-        trtllm_input_global_scale=a1_shared,
-        trtllm_output1_scale=o1,
-        trtllm_output1_gate_scale=o1g,
-        trtllm_output2_scale=o2,
-        trtllm_gate_alpha=ga,
         trtllm=grace_trtllm,
         grace_preformatted_trtllm=True,
     )
@@ -1234,10 +1217,14 @@ def build_grace_trtllm_nvfp4_experts(
     shared_a1: torch.Tensor | None = None,
 ) -> GraceTier3Experts:
     """Prepare ``TrtllmNvfp4Experts`` (``MajorK + F8_128x4``) on GPU and copy directly into Grace HOST_NUMA."""
+    from hyperflare_recipes.components.moe_sm103 import prepare_trtllm_nvfp4_experts
+
     w13_g, w2_g, a1, a2 = scale_vectors
     if shared_a1 is not None:
         a1 = torch.full_like(a1, float(shared_a1.reshape(-1)[0].item()))
-    temp_trtllm = prepare_transient_trtllm_nvfp4_experts(w13_gpu, s13_gpu, w2_gpu, s2_gpu, (w13_g, w2_g, a1, a2))
+    temp_trtllm = prepare_trtllm_nvfp4_experts(
+        w13_gpu, s13_gpu, w2_gpu, s2_gpu, (w13_g, w2_g, a1, a2), persistent=False
+    )
     return build_grace_trtllm_nvfp4_experts_from_parts(
         movable_trtllm=None,
         movable_slice=None,
@@ -1785,15 +1772,23 @@ class ParallaxPrefillStager:
                 binding.launch_wait_stage_complete(dyn.queue_header, self.delta_req_seq)
 
 
-@torch.library.custom_op("flare::parallax_prefill_pre_attn", mutates_args=("order_token",))
+@torch.library.custom_op(
+    "flare::parallax_prefill_pre_attn",
+    mutates_args=("w13", "w13_scale", "w2", "w2_scale", "queue_header", "order_token"),
+)
 def parallax_prefill_pre_attn(
     pred_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    queue_header: torch.Tensor | None,
     order_token: torch.Tensor,
     stager_handle: int,
     layer_idx: int,
     num_global_experts: int,
 ) -> None:
-    del order_token
+    del w13, w13_scale, w2, w2_scale, queue_header, order_token
     _PARALLAX_STAGERS[int(stager_handle)].do_pre_attn_prefetch(
         int(layer_idx),
         pred_ids,
@@ -1802,17 +1797,45 @@ def parallax_prefill_pre_attn(
 
 
 @parallax_prefill_pre_attn.register_fake
-def _fake_parallax_prefill_pre_attn(pred_ids, order_token, stager_handle, layer_idx, num_global_experts) -> None:
+def _fake_parallax_prefill_pre_attn(
+    pred_ids, w13, w13_scale, w2, w2_scale, queue_header, order_token, stager_handle, layer_idx, num_global_experts
+) -> None:
     pass
 
 
 @torch.library.custom_op(
     "flare::parallax_prefill_delta_remap",
-    mutates_args=("order_token", "t1_ids", "t1_w", "t3_ids", "t3_w"),
+    mutates_args=(
+        "w13",
+        "w13_scale",
+        "w2",
+        "w2_scale",
+        "output1_scale",
+        "output1_gate_scale",
+        "output2_scale",
+        "gate_alpha",
+        "layer_epoch",
+        "queue_header",
+        "order_token",
+        "t1_ids",
+        "t1_w",
+        "t3_ids",
+        "t3_w",
+    ),
 )
 def parallax_prefill_delta_remap(
     ids: torch.Tensor,
     route_w: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    output1_scale: torch.Tensor,
+    output1_gate_scale: torch.Tensor,
+    output2_scale: torch.Tensor,
+    gate_alpha: torch.Tensor,
+    layer_epoch: torch.Tensor,
+    queue_header: torch.Tensor | None,
     order_token: torch.Tensor,
     t1_ids: torch.Tensor,
     t1_w: torch.Tensor,
@@ -1823,7 +1846,19 @@ def parallax_prefill_delta_remap(
     num_global_experts: int,
     use_pre_attn: bool,
 ) -> None:
-    del order_token
+    del (
+        w13,
+        w13_scale,
+        w2,
+        w2_scale,
+        output1_scale,
+        output1_gate_scale,
+        output2_scale,
+        gate_alpha,
+        layer_epoch,
+        queue_header,
+        order_token,
+    )
     _PARALLAX_STAGERS[int(stager_handle)].do_delta_and_remap(
         int(layer_idx),
         ids,
@@ -1839,25 +1874,66 @@ def parallax_prefill_delta_remap(
 
 @parallax_prefill_delta_remap.register_fake
 def _fake_parallax_prefill_delta_remap(
-    ids, route_w, order_token, t1_ids, t1_w, t3_ids, t3_w, stager_handle, layer_idx, num_global_experts, use_pre_attn
+    ids,
+    route_w,
+    w13,
+    w13_scale,
+    w2,
+    w2_scale,
+    output1_scale,
+    output1_gate_scale,
+    output2_scale,
+    gate_alpha,
+    layer_epoch,
+    queue_header,
+    order_token,
+    t1_ids,
+    t1_w,
+    t3_ids,
+    t3_w,
+    stager_handle,
+    layer_idx,
+    num_global_experts,
+    use_pre_attn,
 ) -> None:
     pass
 
 
-@torch.library.custom_op("flare::parallax_prefill_exit_and_wait", mutates_args=("order_token",))
+@torch.library.custom_op(
+    "flare::parallax_prefill_exit_and_wait",
+    mutates_args=("w13", "w13_scale", "w2", "w2_scale", "layer_epoch", "queue_header", "order_token"),
+)
 def parallax_prefill_exit_and_wait(
     hbm_dependency: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    layer_epoch: torch.Tensor,
+    queue_header: torch.Tensor | None,
     order_token: torch.Tensor,
     stager_handle: int,
     layer_idx: int,
     use_pre_attn: bool,
 ) -> None:
-    del hbm_dependency, order_token
+    del hbm_dependency, w13, w13_scale, w2, w2_scale, layer_epoch, queue_header, order_token
     _PARALLAX_STAGERS[int(stager_handle)].do_exit_hbm_and_wait_stage(int(layer_idx), bool(use_pre_attn))
 
 
 @parallax_prefill_exit_and_wait.register_fake
-def _fake_parallax_prefill_exit_and_wait(hbm_dependency, order_token, stager_handle, layer_idx, use_pre_attn) -> None:
+def _fake_parallax_prefill_exit_and_wait(
+    hbm_dependency,
+    w13,
+    w13_scale,
+    w2,
+    w2_scale,
+    layer_epoch,
+    queue_header,
+    order_token,
+    stager_handle,
+    layer_idx,
+    use_pre_attn,
+) -> None:
     pass
 
 
@@ -2009,7 +2085,6 @@ class PreparedThreeTierMoE:
             self.mega_moe = mod.PreparedKuiperMegaMoE(
                 self.mega_layer,
                 use_dynamic_mover=True,
-                use_persistent_peer=False,
             )
             self.router_proj = None
             self.router = None
@@ -2019,7 +2094,6 @@ class PreparedThreeTierMoE:
             self.tier3 = None
             self.tier3_slices = ()
             self.tier3_by_size = {}
-            register_finalizer(session, lambda: None)
             return
 
         router_logits = declaration_tensor(examples, "glm5.moe.router_logits", (tokens, num_experts), torch.float32, device)
@@ -2106,8 +2180,6 @@ class PreparedThreeTierMoE:
                 ).functional(session=session)
             self.tier3_by_size[tokens] = self.tier3
 
-        register_finalizer(session, lambda: None)
-
     def prefetch_pre_attn(
         self,
         hidden_pre_attn: torch.Tensor,
@@ -2128,10 +2200,17 @@ class PreparedThreeTierMoE:
         scores = torch.sigmoid(pred_logits)
         biased = scores + self.correction_bias.unsqueeze(0)
         pred_ids = torch.topk(biased, k=self.top_k, dim=-1, sorted=False).indices.to(torch.int32).contiguous()
+        stager = self.parallax_stager
+        dyn = self.dynamic_tier
         parallax_prefill_pre_attn(
             pred_ids,
-            self.parallax_stager.order_token,
-            self.parallax_stager.handle,
+            stager.w13,
+            stager.w13_scale,
+            stager.w2,
+            stager.w2_scale,
+            None if dyn is None else dyn.queue_header,
+            stager.order_token,
+            stager.handle,
             self.layer_idx,
             self.num_experts,
         )
@@ -2194,6 +2273,16 @@ class PreparedThreeTierMoE:
             parallax_prefill_delta_remap(
                 ids,
                 route_w,
+                stager.w13,
+                stager.w13_scale,
+                stager.w2,
+                stager.w2_scale,
+                stager.output1_scale,
+                stager.output1_gate_scale,
+                stager.output2_scale,
+                stager.gate_alpha,
+                dyn.layer_epoch,
+                dyn.queue_header,
                 stager.order_token,
                 t1_ids,
                 t1_w,
@@ -2225,6 +2314,12 @@ class PreparedThreeTierMoE:
             )
             parallax_prefill_exit_and_wait(
                 t1_out,
+                stager.w13,
+                stager.w13_scale,
+                stager.w2,
+                stager.w2_scale,
+                dyn.layer_epoch,
+                dyn.queue_header,
                 stager.order_token,
                 stager.handle,
                 self.layer_idx,

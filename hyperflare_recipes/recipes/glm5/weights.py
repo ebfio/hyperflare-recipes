@@ -23,7 +23,6 @@ from hyperflare_recipes.components.three_tier_moe import (
     build_grace_trtllm_nvfp4_experts,
     build_grace_trtllm_nvfp4_experts_from_parts,
     build_sparse_host_row_mapping,
-    prepare_transient_trtllm_nvfp4_experts,
     quantize_bf16_expert_2d,
 )
 from hyperflare_recipes.components.weights import (
@@ -577,12 +576,13 @@ class Glm5WeightLoader(DirectWeightLoader):
                 torch.full((len(t3_cold),), a1_layer, dtype=torch.float32),
                 vecs_c[3],
             )
-            cold_trtllm = prepare_transient_trtllm_nvfp4_experts(
+            cold_trtllm = prepare_trtllm_nvfp4_experts(
                 w13_c,
                 s13_c.view(torch.uint8),
                 w2_c,
                 s2_c.view(torch.uint8),
                 cold_vecs,
+                persistent=False,
             )
             del w13_c, s13_c, w2_c, s2_c
             tier3_grace = build_grace_trtllm_nvfp4_experts_from_parts(
@@ -618,16 +618,22 @@ class Glm5WeightLoader(DirectWeightLoader):
             live_slot_map = persistent_copy(live_cpu.to(self.device))
             slot_owner = persistent_copy(owner_cpu.to(self.device))
             layer_epoch = persistent_zeros((1,), dtype=torch.int32, device=self.device)
+            if tier3_grace.trtllm is not None:
+                o1, o1g, o2, ga = (
+                    tier3_grace.trtllm.output1_scale,
+                    tier3_grace.trtllm.output1_gate_scale,
+                    tier3_grace.trtllm.output2_scale,
+                    tier3_grace.trtllm.gate_alpha,
+                )
+            else:
+                o1, o1g, o2, ga = (
+                    tier3_grace.trtllm_output1_scale,
+                    tier3_grace.trtllm_output1_gate_scale,
+                    tier3_grace.trtllm_output2_scale,
+                    tier3_grace.trtllm_gate_alpha,
+                )
             host_scalars = persistent_copy(
-                torch.stack(
-                    (
-                        tier3_grace.trtllm_output1_scale,
-                        tier3_grace.trtllm_output1_gate_scale,
-                        tier3_grace.trtllm_output2_scale,
-                        tier3_grace.trtllm_gate_alpha,
-                    ),
-                    dim=1,
-                ).contiguous()
+                torch.stack((o1, o1g, o2, ga), dim=1).contiguous()
             )
             for t in (global_to_r0_map, live_slot_map, slot_owner, layer_epoch, host_scalars):
                 record_numeric_tensor(t)
