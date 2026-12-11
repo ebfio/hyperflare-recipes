@@ -87,6 +87,30 @@ from .weights import ThreeTierMoEWeights, load_rank0_weights
 
 _COMPILED_KINDS = ("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative")
 _KV_ALLOCATION_MARGIN = 64 << 20
+_MAX_STATE_ROW_VA_BYTES = 64 << 30
+_MAX_KV_PAGE_VA_BYTES = 160 << 30
+
+
+def _dynamic_va_limits(
+    total_mem: int,
+    *,
+    pages: int,
+    pbytes: int,
+    state_rows: int,
+    row_bytes: int,
+) -> tuple[int, int]:
+    """Bound CoreStorage dynamic VA reservations inside its 512 GiB upper-half device window.
+
+    CoreStorage places _persistent_arena (up to min(total_mem, 256 GiB)) and all dynamic
+    STATE_ROWS + KV_PAGES virtual ranges inside [DEVICE_BASE + 512 GiB, DEVICE_BASE + 1 TiB).
+    Capping dynamic extents to 64 GiB + 160 GiB leaves >= 31 GiB headroom even after
+    per-region VMM granularity rounding across all GLM-5 latent and FP8 index KV pools.
+    """
+    max_row_bytes = min(total_mem, _MAX_STATE_ROW_VA_BYTES)
+    max_page_bytes = min(total_mem, _MAX_KV_PAGE_VA_BYTES)
+    max_cache_pages = max(pages, max_page_bytes // pbytes)
+    max_state_rows = max(state_rows + 1, max_row_bytes // row_bytes)
+    return max_cache_pages, max_state_rows
 
 
 def _default_parameters() -> Glm5Parameters:
@@ -482,8 +506,13 @@ def prepare_rank(
             draft_config=model_cfg.draft,
         )
         total_mem = torch.cuda.mem_get_info(device)[1]
-        max_row_bytes = min(total_mem, 64 << 30)
-        max_cache_pages = max(pages, total_mem // pbytes)
+        max_cache_pages, max_state_rows = _dynamic_va_limits(
+            total_mem,
+            pages=pages,
+            pbytes=pbytes,
+            state_rows=state_rows,
+            row_bytes=layout.row_bytes,
+        )
         virtual_pages = None
         if core_storage is None:
             from ignition.preparation.virtual_storage import VirtualStorage
@@ -500,7 +529,7 @@ def prepare_rank(
             storage=core_storage,
             virtual=virtual_pages,
             maximum_pages=max_cache_pages,
-            maximum_rows=max(state_rows + 1, max_row_bytes // layout.row_bytes),
+            maximum_rows=max_state_rows,
             backed_slots=min(state_rows + 1, 1 + 2 * slots),
         )
 
@@ -864,7 +893,7 @@ def prepare_rank(
             # growing rounds each pool up to allocation granularity.
             free += virtual_pages.nbytes - len(virtual_pages.dynamic_regions) * virtual_pages.granularity
         available = free - config.headroom_bytes - _KV_ALLOCATION_MARGIN
-        pages = available // pbytes if config.pages is None else config.pages
+        pages = min(available // pbytes, max_cache_pages) if config.pages is None else config.pages
         if pages < (config.minimum_pages or config.preparation_pages) or pages * pbytes > available:
             raise MemoryError("prepared GLM-5 graph catalog leaves insufficient HBM for requested KV pages")
         if pages > max_cache_pages:
