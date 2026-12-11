@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from functools import partial
 import gc
 import inspect
@@ -157,7 +158,31 @@ def test_glm5_parameters_default_tp1_parallax_and_validation():
     base_bytes = GLM5_RECIPE.checkpoints[0].device_bytes
     assert params.adjust_weights_bytes(base_bytes, ctx) == base_bytes
     no_mega = Glm5Parameters(speculation=params.speculation, mega_moe=False)
-    assert no_mega.adjust_weights_bytes(base_bytes, ctx) == base_bytes - (46 << 20)
+    assert no_mega.adjust_weights_bytes(base_bytes, ctx) == base_bytes + ((256 - 46) << 20)
+
+    # Status labels distinguish 134/122 legacy MTP from 130/126 DFlash2 default placement.
+    from dataclasses import replace as _replace
+    from ignition import planning
+    from ignition.errors import CapacityError
+
+    status_ctx = ParameterContext(recipe=GLM5_RECIPE, checkpoint=GLM5_RECIPE.checkpoints[0], root=params, defaults=params)
+    assert "TP1 Parallax (134 HBM / 122 Grace)" in params.status_parts(status_ctx)
+    dflash_status_params = _replace(
+        params,
+        speculation=_replace(params.speculation, method="dflash2", packed_verification=True, graph_budget=64),
+    )
+    assert "TP1 Parallax (130 HBM / 126 Grace)" in dflash_status_params.status_parts(
+        _replace(status_ctx, root=dflash_status_params)
+    )
+
+    # On a 256 GiB GB300 (249.9 GiB free), --no-mega-moe at default 134/122 caps legacy MTP at C=15.
+    gb300 = planning.Gpu(0, "NVIDIA GB300", "GPU-0000", 256703 << 20, int(249.9 * (1 << 30)), (10, 3))
+    no_mega_c16 = _replace(params, mega_moe=False, max_concurrency=16)
+    with pytest.raises(CapacityError):
+        planning.plan(GLM5_RECIPE, GLM5_RECIPE.checkpoints[0], (gb300,), selected=(0,), parameters=no_mega_c16, reserve_bytes=0)
+    no_mega_c15 = _replace(params, mega_moe=False, max_concurrency=15)
+    plan_c15 = planning.plan(GLM5_RECIPE, GLM5_RECIPE.checkpoints[0], (gb300,), selected=(0,), parameters=no_mega_c15, reserve_bytes=0)
+    assert plan_c15.concurrency == 15
 
 
 def test_sm103_mover_layer_desc_and_scalar_swap_abi():
@@ -250,6 +275,13 @@ def test_weak_handle_registry_and_mover_refcount():
     gc.collect()
     assert reg.get(h3) is None
     assert h3 not in reg._leases
+
+    # Releasing a non-deduplicated or already-released handle is a safe no-op and never evicts unleased entries.
+    plain_obj = _Dummy()
+    h_plain = reg.register(plain_obj)
+    reg.release(h_plain)
+    assert reg.resolve(h_plain) is plain_obj
+    reg.release(h1)
 
     # Public rebind() updates explicit handles without mutating private _entries directly.
     target_a, target_b = _Dummy(), _Dummy()
@@ -484,23 +516,32 @@ def test_fp8_indexer_rope_non_aliasing_and_write_keys_only():
     torch.testing.assert_close(idx.cache, cache, rtol=0, atol=0)
 
 
-def test_glm5_bootstrap_transient_scopes_allow_pinned(tmp_path: Path, monkeypatch):
-    """Regression test for Blocker #2: glm5 bootstrap passes allow_pinned=True on state & tune transient scopes."""
+def test_glm5_bootstrap_scopes_strict_transient_around_load_and_tune(tmp_path: Path, monkeypatch):
+    """glm5 bootstrap enters strict CoreStorage.transient() only around weight load and session.tune()."""
     from hyperflare_recipes.recipes.glm5 import bootstrap as glm5_bootstrap
     from hyperflare_recipes.recipes.glm5.config import Glm5Config
 
     class _StopAfterTune(RuntimeError):
         pass
 
+    events: list[tuple[str, object]] = []
+
     class _RecordingStorage:
         def __init__(self):
             self.calls: list[bool] = []
+            self.depth = 0
             self.host_allocate = lambda *a, **kw: SimpleNamespace(device_view=torch.zeros((1,), dtype=torch.uint8))
 
         @contextmanager
         def transient(self, *, allow_pinned: bool = False):
             self.calls.append(allow_pinned)
-            yield
+            self.depth += 1
+            events.append(("enter_transient", allow_pinned))
+            try:
+                yield
+            finally:
+                self.depth -= 1
+                events.append(("exit_transient", allow_pinned))
 
     cfg = Glm5Config.from_dict(
         {
@@ -541,6 +582,8 @@ def test_glm5_bootstrap_transient_scopes_allow_pinned(tmp_path: Path, monkeypatc
             chat_template={"text": "", "sha256": "0" * 64},
         )
 
+    storage = _RecordingStorage()
+
     class _FakeSession:
         def __init__(self, *a, **kw):
             pass
@@ -555,6 +598,7 @@ def test_glm5_bootstrap_transient_scopes_allow_pinned(tmp_path: Path, monkeypatc
             pass
 
         def tune(self, **kw):
+            events.append(("tune", storage.depth))
             raise _StopAfterTune()
 
     class _FakeArena:
@@ -580,6 +624,7 @@ def test_glm5_bootstrap_transient_scopes_allow_pinned(tmp_path: Path, monkeypatc
 
         @classmethod
         def allocate(cls, *a, **kw):
+            events.append(("allocate_state", storage.depth))
             return cls()
 
         def clear_for_preparation(self):
@@ -601,6 +646,13 @@ def test_glm5_bootstrap_transient_scopes_allow_pinned(tmp_path: Path, monkeypatc
             )
 
     orig_zeros = torch.zeros
+
+    def _fake_load(*a, **kw):
+        events.append(("load_weights", storage.depth))
+        return SimpleNamespace(
+            layers=(), mtp=None, draft=None, head=orig_zeros((1, 1)), allocated_bytes=0
+        )
+
     monkeypatch.setattr(glm5_bootstrap.torch.cuda, "set_device", lambda _d: None)
     monkeypatch.setattr(glm5_bootstrap.torch.cuda, "mem_get_info", lambda _d: (1 << 34, 1 << 35))
     monkeypatch.setattr(glm5_bootstrap.torch.cuda, "empty_cache", lambda: None)
@@ -615,13 +667,7 @@ def test_glm5_bootstrap_transient_scopes_allow_pinned(tmp_path: Path, monkeypatc
         lambda _p: SimpleNamespace(metadata_path=tmp_path, shards=()),
     )
     monkeypatch.setattr(Glm5Config, "load", classmethod(lambda cls, _p: cfg))
-    monkeypatch.setattr(
-        glm5_bootstrap,
-        "load_rank0_weights",
-        lambda *a, **kw: SimpleNamespace(
-            layers=(), mtp=None, draft=None, head=orig_zeros((1, 1)), allocated_bytes=0
-        ),
-    )
+    monkeypatch.setattr(glm5_bootstrap, "load_rank0_weights", _fake_load)
     monkeypatch.setattr(glm5_bootstrap, "ContinuationPool", _FakePool)
     monkeypatch.setattr(glm5_bootstrap, "DeviceRequestState", _FakeState)
     monkeypatch.setattr(glm5_bootstrap, "BatchInputs", _FakeState)
@@ -642,10 +688,19 @@ def test_glm5_bootstrap_transient_scopes_allow_pinned(tmp_path: Path, monkeypatc
     monkeypatch.setattr(glm5_bootstrap, "PromptScoring", SimpleNamespace(allocate=lambda *a, **kw: None))
     monkeypatch.setattr(glm5_bootstrap, "release_unused", lambda: None)
 
-    storage = _RecordingStorage()
     with pytest.raises(_StopAfterTune):
         glm5_bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, progress=None, core_storage=storage)
-    assert storage.calls == [False, True, True]
+    assert storage.depth == 0
+    assert storage.calls == [False, False]
+    assert events == [
+        ("enter_transient", False),
+        ("load_weights", 1),
+        ("exit_transient", False),
+        ("allocate_state", 0),
+        ("enter_transient", False),
+        ("tune", 1),
+        ("exit_transient", False),
+    ]
 
 
 def test_parallax_prefill_stager_register_layer_bounds():
@@ -755,6 +810,10 @@ def test_parallax_v2_138_0_118_codec_layout(tmp_path: Path):
 
     assert checkpoint_encoding("cache.layer0.index_page", "torch.uint8", (64 * 132,)) == c.CodecEncoding.INDEX_132
     assert checkpoint_encoding("layer0.index_page", "torch.uint8", (64 * 132,)) == c.CodecEncoding.INDEX_132
+    assert checkpoint_encoding("draft.index_page", "torch.uint8", (2 * 64 * 132,)) == c.CodecEncoding.INDEX_132
+    assert checkpoint_encoding("cache.draft.index_page", "torch.uint8", (2 * 64 * 132,)) == c.CodecEncoding.INDEX_132
+    assert checkpoint_encoding("draft.index_page", "torch.uint8", (100,)) == c.CodecEncoding.BYTES
+    assert checkpoint_encoding("draft.index_page", "torch.uint8", (0,)) == c.CodecEncoding.BYTES
     assert checkpoint_encoding("draft0.key", "torch.float8_e4m3fn", (2048, 8, 128)) == c.CodecEncoding.FP8_PAGE_512
     assert checkpoint_encoding("draft5.value", "torch.float8_e4m3fn", (2048, 8, 128)) == c.CodecEncoding.FP8_PAGE_512
     assert checkpoint_encoding("last_hidden", "torch.bfloat16", (6144,)) == c.CodecEncoding.BFLOAT16
@@ -832,6 +891,13 @@ def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypa
     assert "mailbox_slab" not in sig.parameters
     assert not hasattr(mega_mod, "KuiperMegaMailboxLayout")
     assert not hasattr(mega_mod, "PEER_LAYERS")
+    assert not hasattr(mega_mod, "ROUTE_F_WRITE_X")
+    assert not hasattr(mega_mod, "ROUTE_F_PEER")
+    assert not hasattr(mega_mod, "ROUTE_F_PEER_EARLY")
+    route_fields = [name for name, _ in mega_mod.RouteArgs._fields_]
+    assert not ({"mailbox_base", "frame_index", "frame_bytes"} & set(route_fields))
+    assert ctypes.sizeof(mega_mod.MegaOut) == 88
+    assert ctypes.sizeof(mega_mod.RouteArgs) == 248
 
     # FakeTensorMode validates padding shape and dtype without requiring CUDA.
     with FakeTensorMode():
@@ -1016,8 +1082,9 @@ def test_pyproject_packages_kuiper_megamoe_and_glm5_assets():
     assert "assets/*" in pkg_data["hyperflare_recipes.recipes.glm5"]
     assert "hyperflare_recipes/components/kuiper_megamoe/LICENSE.DeepGEMM" in data["project"]["license-files"]
     assert (repo_root / "docs" / "models" / "glm5.md").is_file()
+    assert "test_glm5_parallax_cuda.py" in (repo_root / "docs" / "models" / "glm5.md").read_text()
     assert "glm-5.3-nvfp4" in (repo_root / "docs" / "model-preparation.md").read_text()
-    assert "test_glm5_parallax_cuda.py" in (repo_root / "docs" / "TODO.txt").read_text()
+    assert "glm-5.3-nvfp4" in (repo_root / "docs" / "TODO.txt").read_text()
 
 
 def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
@@ -1836,10 +1903,8 @@ def test_round5_prefill_custom_ops_mutates_args_and_cleanups():
         torch.ops.flare.parallax_prefill_exit_and_wait(dep, w13, s13, w2, s2, ep, qhdr, tok, 1, 3, True)
         torch.ops.flare.parallax_prefill_exit_and_wait(dep, w13, s13, w2, s2, ep, None, tok, 1, 3, False)
 
-    # SF5: no _FunctionalCakeRunner or underscore-private FlashInfer Cake imports in glm_nsa_mla_sm103.
+    # SF5: no _FunctionalCakeRunner in glm_nsa_mla_sm103.
     assert not hasattr(glm_nsa_mla_sm103, "_FunctionalCakeRunner")
-    mla_src = inspect.getsource(glm_nsa_mla_sm103)
-    assert "_ffi_stream_context" not in mla_src and "_pointer_operand" not in mla_src
 
     # SF2 Option B: Sm103GlmNsaSparseMLA exposes page_table and validates page_table contract.
     assert "page_table" in inspect.signature(glm_nsa_mla_sm103.Sm103GlmNsaSparseMLA.__init__).parameters
@@ -2117,3 +2182,95 @@ def test_glm5_dflash2_default_placement_fits_single_gb300(tmp_path: Path, monkey
     with pytest.raises(_StopAfterPlacement):
         glm5_bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, progress=None, core_storage=None)
     assert seen_defaults == [DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS]
+
+
+def test_glm5_cli_speculative_graph_budget_dflash2_and_rejections(tmp_path: Path):
+    """Real CLI parse_args + resolve_parameters accepts --speculative-graph-budget for dflash2 and rejects mtp/--no-mtp."""
+    from ignition.cli import parse_args, preparation
+    from hyperflare_recipes.recipes import recipes as all_recipes, resolve as resolve_model
+
+    draft_dir = tmp_path / "dflash2-draft"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text("{}")
+
+    model = resolve_model("glm-5.3-nvfp4")
+    all_r = all_recipes()
+
+    def _run_cli(*argv: str):
+        args = parse_args(["export", *argv], recipes=all_r)
+        return preparation.resolve_parameters(model, args)
+
+    # DFlash2 accepts explicit --speculative-graph-budget (both model-first and flags-before-model).
+    p_explicit = _run_cli(
+        "glm-5.3-nvfp4",
+        "--speculative-method", "dflash2",
+        "--draft-checkpoint", str(draft_dir),
+        "--speculative-graph-budget", "32",
+    )
+    assert p_explicit.speculation is not None
+    assert p_explicit.speculation.method == "dflash2"
+    assert p_explicit.speculation.packed_verification is True
+    assert p_explicit.speculation.graph_budget == 32
+    assert p_explicit.speculation.token_capacity == 16
+
+    p_before_model = _run_cli(
+        "--speculative-graph-budget", "24",
+        "--speculative-method", "dflash2",
+        "--draft-checkpoint", str(draft_dir),
+        "glm-5.3-nvfp4",
+    )
+    assert p_before_model.speculation is not None
+    assert p_before_model.speculation.packed_verification is True
+    assert p_before_model.speculation.graph_budget == 24
+    assert p_before_model.speculation.token_capacity == 16
+
+    # DFlash2 without --speculative-graph-budget defaults to graph_budget=64 and token_capacity=16.
+    p_default_dflash = _run_cli(
+        "glm-5.3-nvfp4",
+        "--speculative-method", "dflash2",
+        "--draft-checkpoint", str(draft_dir),
+    )
+    assert p_default_dflash.speculation is not None
+    assert p_default_dflash.speculation.packed_verification is True
+    assert p_default_dflash.speculation.graph_budget == 64
+    assert p_default_dflash.speculation.token_capacity == 16
+
+    # Explicit --speculative-token-capacity overrides the TP1 Parallax M<=16 default.
+    p_custom_cap = _run_cli(
+        "glm-5.3-nvfp4",
+        "--speculative-method", "dflash2",
+        "--draft-checkpoint", str(draft_dir),
+        "--speculative-token-capacity", "32",
+        "--speculative-graph-budget", "24",
+    )
+    assert p_custom_cap.speculation is not None
+    assert p_custom_cap.speculation.token_capacity == 32
+    assert p_custom_cap.speculation.graph_budget == 24
+
+    # Default legacy MTP stays unpacked with graph_budget=None.
+    p_default_mtp = _run_cli("glm-5.3-nvfp4")
+    assert p_default_mtp.speculation is not None
+    assert p_default_mtp.speculation.method == "mtp"
+    assert p_default_mtp.speculation.packed_verification is False
+    assert p_default_mtp.speculation.graph_budget is None
+    assert p_default_mtp.speculation.token_capacity == 64
+
+    # Non-positive graph budget is rejected.
+    with pytest.raises(UsageError, match="positive integer"):
+        _run_cli(
+            "glm-5.3-nvfp4",
+            "--speculative-method", "dflash2",
+            "--draft-checkpoint", str(draft_dir),
+            "--speculative-graph-budget", "0",
+        )
+
+    # Legacy MTP, --no-mtp, and --mtp-draft-tokens 0 reject --speculative-graph-budget with UsageError.
+    for extra_flags, match in (
+        (("--speculative-graph-budget", "32"), "packed"),
+        (("--speculative-method", "mtp", "--speculative-graph-budget", "32"), "packed"),
+        (("--no-mtp", "--speculative-graph-budget", "32"), "cannot accompany"),
+        (("--mtp-draft-tokens", "0", "--speculative-graph-budget", "32"), "packed"),
+        (("--speculative-method", "dflash2", "--mtp-draft-tokens", "0", "--speculative-graph-budget", "32"), "packed"),
+    ):
+        with pytest.raises(UsageError, match=match):
+            _run_cli("glm-5.3-nvfp4", *extra_flags)

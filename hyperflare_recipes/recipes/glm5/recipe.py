@@ -61,6 +61,11 @@ _DFLASH2_RING_PLANE_BYTES = 2048 * 8 * 128
 # Estimated Rank-0 operator scratch, CUDA context, and captured graph pool.
 # Single-GPU TP1 Parallax uses eager CUDA graph capture (compile_decoder=False), reclaiming ~8-10 GiB pool0 scratch.
 _PARALLAX_GRAPH_BYTES = 3584 << 20
+# Decode MoE scratch: MegaMoE shares one 46 MiB runtime arena, whereas --no-mega-moe allocates
+# per-shape TRT-LLM decode/verify runners (hbm + cold_direct) whose metadata buffers and graph state
+# exceed the MegaMoE arena by ~210 MiB, capping default 134/122 legacy MTP on a 256 GiB GB300 at C=15.
+_MEGA_MOE_SCRATCH_BYTES = 46 << 20
+_FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES = 256 << 20
 # Depth-matched packed DFlash2 token capacity default for TP1 Parallax (M <= 16 saturates 374 GB/s C2C).
 PARALLAX_SPECULATIVE_TOKEN_CAPACITY = 16
 
@@ -128,7 +133,7 @@ class Glm5Parameters(RecipeParameters):
         group="capacity and compression",
         metavar="JSON_OR_PATH",
         scope=ParameterScope.TARGET_WEIGHT,
-        default_label="134 HBM / 122 Grace (dynamic mover)",
+        default_label="134 HBM / 122 Grace for MTP, 130 HBM / 126 Grace for DFlash2 (dynamic mover)",
         help="JSON object or file path partitioning 256 routed experts per MoE layer across"
              " Tier 1 (GB300 HBM) and Tier 3 (Grace LPDDR5X C2C) with optional dynamic_mover config",
         status_label=lambda v: "custom MoE placement" if v else "TP1 Parallax (134 HBM / 122 Grace)",
@@ -209,35 +214,63 @@ class Glm5Parameters(RecipeParameters):
         return Path(raw).expanduser().resolve()
 
 
+    def _cli_speculation_view(self) -> Glm5Parameters:
+        """Expose packed-verification CLI flags (`--speculative-graph-budget`) when `dflash2` is supported."""
+        spec = self.speculation
+        if spec is not None and not spec.packed_verification and "dflash2" in spec.supported_methods:
+            budget = spec.graph_budget if spec.graph_budget is not None else (64 if spec.draft_tokens >= 1 else None)
+            return replace(
+                self,
+                speculation=replace(spec, packed_verification=True, graph_budget=budget),
+            )
+        return self
+
+    def add_arguments(self, parser, context: ParameterContext, *, include_multi_host: bool = True) -> None:
+        super(Glm5Parameters, self._cli_speculation_view()).add_arguments(
+            parser, context, include_multi_host=include_multi_host
+        )
+
+    def option_arities(self, context: ParameterContext, *, include_multi_host: bool = True):
+        return super(Glm5Parameters, self._cli_speculation_view()).option_arities(
+            context, include_multi_host=include_multi_host
+        )
+
+    def explicit_speculation_flags(self, args: Any, context: ParameterContext) -> list[str]:
+        return super(Glm5Parameters, self._cli_speculation_view()).explicit_speculation_flags(args, context)
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        parts = super().status_parts(context)
+        if self.tier_placement_json is None and self.is_dflash2:
+            parts = [
+                "TP1 Parallax (130 HBM / 126 Grace)" if part == "TP1 Parallax (134 HBM / 122 Grace)" else part
+                for part in parts
+            ]
+        return parts
+
     def resolve(self, args: Any, configuration: Any, alias: str, context: ParameterContext) -> Glm5Parameters:
-        resolved = super().resolve(args, configuration, alias, context)
+        no_mtp = bool(getattr(args, "no_mtp", False))
+        base = self
+        if not no_mtp and self.speculation is not None:
+            requested_method = getattr(args, "speculative_method", None)
+            effective_method = self.speculation.method if requested_method is None else requested_method
+            if effective_method == "dflash2":
+                base = self._cli_speculation_view()
+        resolved = super(Glm5Parameters, base).resolve(args, configuration, alias, context)
         # Normalize `--mtp-draft-tokens 0` to clean target-only mode for incremental bring-up.
         if resolved.speculation is not None and resolved.speculation.draft_tokens == 0:
             resolved = resolved.without_speculation()
-        elif resolved.speculation is not None and resolved.speculation.method != "dflash2":
-            # Legacy L=78 MTP uses unpacked speculative{b}x{w} graphs, not packed verification.
-            if resolved.speculation.packed_verification or resolved.speculation.graph_budget is not None:
-                resolved = replace(
-                    resolved,
-                    speculation=replace(resolved.speculation, packed_verification=False, graph_budget=None),
-                )
         elif resolved.speculation is not None and resolved.speculation.method == "dflash2":
             # TP1 Parallax uses packed verification for DFlash2 and defaults to depth-matched M <= 16
             # (explicit --speculative-token-capacity still overrides).
-            spec_updates: dict[str, Any] = {
-                "packed_verification": True,
-                "graph_budget": resolved.speculation.graph_budget or 64,
-            }
             if (
                 getattr(args, "speculative_token_capacity", None) is None
                 and resolved.speculation.token_capacity is not None
                 and resolved.speculation.token_capacity > PARALLAX_SPECULATIVE_TOKEN_CAPACITY
             ):
-                spec_updates["token_capacity"] = PARALLAX_SPECULATIVE_TOKEN_CAPACITY
-            resolved = replace(
-                resolved,
-                speculation=replace(resolved.speculation, **spec_updates),
-            )
+                resolved = replace(
+                    resolved,
+                    speculation=replace(resolved.speculation, token_capacity=PARALLAX_SPECULATIVE_TOKEN_CAPACITY),
+                )
         return resolved
 
     def _resolved_placement(self):
@@ -325,8 +358,12 @@ class Glm5Parameters(RecipeParameters):
             placement.max_host_experts,
             spare_slots=placement.dynamic_mover.spare_slots if placement.dynamic_mover.enabled else 0,
         )
-        mega_scratch = (46 << 20) if (mega_moe and placement.dynamic_mover.enabled) else 0
-        # 1-buffer selective TMA stager + 128 MiB shared FlashInfer body_arena + optional MegaMoE scratch.
+        decode_moe_scratch = (
+            (_MEGA_MOE_SCRATCH_BYTES if mega_moe else _FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES)
+            if placement.dynamic_mover.enabled
+            else 0
+        )
+        # 1-buffer selective TMA stager + 128 MiB shared FlashInfer body_arena + decode MoE scratch.
         stager_hbm = (
             parallax_prefill_stager_bytes(
                 stager_rows,
@@ -334,7 +371,7 @@ class Glm5Parameters(RecipeParameters):
                 intermediate_size=_MOE_INTERMEDIATE_SIZE,
             )
             + PARALLAX_BODY_ARENA_BYTES
-            + mega_scratch
+            + decode_moe_scratch
         )
         return base_hbm + tier1_hbm + stager_hbm
 

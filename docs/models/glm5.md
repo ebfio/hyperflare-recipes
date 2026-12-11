@@ -22,15 +22,23 @@ the [zai-org/GLM-5 model card](https://huggingface.co/zai-org/GLM-5):
 
 ## Single-GPU TP1 Parallax residency and MegaMoE
 
-By default, each MoE layer partitions its 256 routed NVFP4 experts across
-**134 HBM slots** and **122 Grace LPDDR5X C2C slots** with `dynamic_mover`
-enabled (`8` persistent worker SMs, `32` movable slots, `1` spare HBM swap slot,
-Uncapped TinyLFU eviction with `max_score_multiplier=0`):
+By default, each MoE layer partitions its 256 routed NVFP4 experts with
+`dynamic_mover` enabled (`8` persistent worker SMs, `32` movable slots, `1`
+spare HBM swap slot, Uncapped TinyLFU eviction with `max_score_multiplier=0`):
+**134 HBM slots / 122 Grace LPDDR5X C2C slots** for default legacy L=78 MTP and
+target-only (`--no-mtp`) modes, and **130 HBM slots / 126 Grace LPDDR5X C2C
+slots** for `--speculative-method dflash2` (shifting 4 routed experts per layer
+to Grace C2C to accommodate BF16 DFlash2 weights and FP8 continuation rings on a
+single 256 GiB GB300 at default `--max-concurrency 16`).
 
 - **Decode (`M <= 64`):** Uses the fused SM103 NVFP4 MegaMoE kernel
   (`kuiper_megamoe`), combining routing, activation quantization, HBM experts,
   and a dedicated Grace C2C TMA lane (`--mega-lane-clusters`, default `4`).
-  Passing `--no-mega-moe` falls back to TRT-LLM tier runners.
+  Passing `--no-mega-moe` falls back to per-shape TRT-LLM tier runners (`hbm`
+  and `cold_direct`), whose additional metadata and graph state cap default
+  `134 HBM / 122 Grace` legacy MTP on a 256 GiB GB300 at `--max-concurrency 15`
+  (use `--max-concurrency 15`, `--online-mxfp8`, or a custom
+  `--tier-placement-json` when disabling MegaMoE).
 - **Prefill (`M > 64`):** Uses a 1-buffer selective TMA prefill stager
   (`ParallaxPrefillStager`) with a Dekker snapshot/exit protocol and direct
   mapped-host fallback when the persistent mover worker is inactive.
@@ -47,8 +55,10 @@ Uncapped TinyLFU eviction with `max_score_multiplier=0`):
   a dedicated L=78 FP8 index cache (`54,728 B/tok`).
 - **DFlash2 (`--speculative-method dflash2 --draft-checkpoint <PATH>`):** Runs
   the 6-layer SM103-native DFlash2 block-diffusion draft (up to 15 draft tokens,
-  depth-matched `token_capacity=16` default on TP1 Parallax; explicit
-  `--speculative-token-capacity` still overrides).
+  packed verification with default `--speculative-graph-budget 64` and
+  depth-matched `--speculative-token-capacity 16` on TP1 Parallax; explicit
+  `--speculative-graph-budget` and `--speculative-token-capacity` still
+  override).
 
 ## Recipe-specific flags (`Glm5Parameters`)
 
@@ -57,7 +67,8 @@ Uncapped TinyLFU eviction with `max_score_multiplier=0`):
   MoE layer and `0` Tier-2 experts for TP1) and optional `dynamic_mover`
   parameters.
 - `--no-mega-moe`: Disable the fused SM103 NVFP4 MegaMoE decode kernel and fall
-  back to TRT-LLM tier runners.
+  back to per-shape TRT-LLM tier runners (caps default `134 HBM / 122 Grace`
+  legacy MTP at `--max-concurrency 15` on a 256 GiB GB300).
 - `--mega-lane-clusters N`: Number of 2-CTA SM103 MegaMoE clusters dedicated to
   the Grace C2C TMA lane (`1..32`, default `4`).
 - `--mega-steal`: Allow idle HBM MegaMoE clusters to steal remaining Grace C2C
@@ -73,7 +84,13 @@ Uncapped TinyLFU eviction with `max_score_multiplier=0`):
 
 - **CPU contract tests:** `pytest tests/recipes/test_glm5_parallax_cpu.py`
 - **SM103 CUDA parity tests:** `pytest tests/recipes/test_glm5_parallax_cuda.py`
-- **Qualification:** Single-GPU TP1 DGX Station GB300 (`SM103`) post-rebase
-  Layer-2 CUDA parity execution, Layer-3 `ignition export` + `flare run`
-  qualification across default legacy MTP and DFlash2 modes, and a `qualify/`
-  parity harness remain open in [docs/TODO.txt](../TODO.txt).
+- **Qualification:** Single-GPU TP1 NVIDIA DGX Station GB300 (`SM103`) is
+  qualified across Layer-2 CUDA numerical parity
+  (`tests/recipes/test_glm5_parallax_cuda.py`) and Layer-3 `ignition export` +
+  native `flare run` for default legacy L=78 MTP (`134 HBM / 122 Grace`,
+  `--max-concurrency 16`), `--no-mega-moe` fallback (`--max-concurrency 15`
+  ceiling at default `134 HBM / 122 Grace` placement), and SM103-native DFlash2
+  (`130 HBM / 126 Grace`, `--max-concurrency 16`). A dedicated `qualify/`
+  checkpoint reference parity harness and live serving qualification for
+  optional flag combinations (`--no-mtp-index-share`, `--online-mxfp8`,
+  `--prompt-logprobs`) remain tracked in [docs/TODO.txt](../TODO.txt).

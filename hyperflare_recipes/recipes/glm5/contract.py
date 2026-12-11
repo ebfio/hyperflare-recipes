@@ -11,7 +11,7 @@ import math
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
-from .recipe import INDEX_RECORD_BYTES, PAGE_TOKENS
+from .recipe import PAGE_TOKENS
 
 VOCABULARY = 154880
 INPUT_VOCABULARY = 154880
@@ -37,9 +37,8 @@ def checkpoint_encoding(name: str, dtype: object, shape: tuple[int, ...]) -> int
     dtype_name = str(dtype)
     dims = tuple(shape)
     if dtype_name == "torch.uint8" and base.endswith((".index", ".index_page")):
-        if dims[-2:] == (PAGE_TOKENS, INDEX_RECORD_BYTES) or dims[-1:] == (
-            PAGE_TOKENS * INDEX_RECORD_BYTES,
-        ):
+        nbytes = math.prod(dims)
+        if nbytes > 0 and nbytes % c.CodecEncoding.INDEX_132.block_bytes == 0:
             return c.CodecEncoding.INDEX_132
     if dtype_name == "torch.float8_e4m3fn" and base.startswith("draft") and base.endswith((".key", ".value")):
         nbytes = math.prod(dims)
