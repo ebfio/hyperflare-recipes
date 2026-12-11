@@ -1864,3 +1864,153 @@ def test_round5_prefill_custom_ops_mutates_args_and_cleanups():
     pos = torch.tensor([3], dtype=torch.int32)
     out_log, out_len = glm5_mtp.prepare_draft_logical_topk(saved_log, saved_len, pos, step_idx=0, topk=4)
     assert out_log.tolist() == [[0, 1, 2, 3]] and out_len.tolist() == [4]
+
+
+def test_glm5_core_storage_dynamic_va_budget_within_512gib(tmp_path: Path, monkeypatch):
+    """Regression test: CoreStorage persistent + STATE_ROWS + KV_PAGES VA stays within 512 GiB."""
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from hyperflare_recipes.recipes.glm5 import bootstrap as glm5_bootstrap
+    from hyperflare_recipes.recipes.glm5.dflash import GLM5_DFLASH2_EXPECTED
+    from hyperflare_recipes.recipes.glm5.pool import continuation_layout, page_bytes, page_specs
+
+    cfg = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "num_hidden_layers": 78,
+            "first_k_dense_replace": 3,
+            "num_nextn_predict_layers": 1,
+        }
+    )
+    draft_dict = {
+        "model_type": "qwen3",
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_act": "silu",
+        "dtype": "bfloat16",
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "tie_word_embeddings": False,
+        "use_sliding_window": True,
+        "is_causal": False,
+        "hidden_size": cfg.hidden_size,
+        "vocab_size": cfg.vocab_size,
+        "num_target_layers": 78,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0},
+        "layer_types": ["sliding_attention"] * 6,
+        **GLM5_DFLASH2_EXPECTED,
+        "dflash_config": {
+            **GLM5_DFLASH2_EXPECTED["dflash_config"],
+            "target_layer_ids": [1, 16, 31, 46, 61, 76],
+        },
+    }
+    draft_cfg = DFlash2Config.from_dict(
+        draft_dict,
+        target_hidden=cfg.hidden_size,
+        target_vocabulary=cfg.vocab_size,
+        target_layers=78,
+        expected=GLM5_DFLASH2_EXPECTED,
+    )
+
+    gb300_mem = 256703 << 20  # 250.69 GiB HBM3e
+    va_upper_half = 1 << 39  # CoreStorage upper-half VA window: 512 GiB
+
+    for mtp, share, dcfg in (
+        (True, True, None),
+        (True, False, None),
+        (False, True, None),
+        (True, True, draft_cfg),
+    ):
+        specs = tuple(page_specs(cfg, mtp=mtp, index_share_for_mtp_iteration=share, draft_config=dcfg))
+        pbytes = page_bytes(cfg, mtp=mtp, index_share_for_mtp_iteration=share, draft_config=dcfg)
+        layout = continuation_layout(cfg, mtp=mtp, index_share_for_mtp_iteration=share, draft_config=dcfg)
+        state_rows = layout.snapshot_capacity(4 << 30) + 4
+
+        for total_mem in (gb300_mem, 256 << 30, 512 << 30):
+            max_pages, max_rows = glm5_bootstrap._dynamic_va_limits(
+                total_mem,
+                pages=24,
+                pbytes=pbytes,
+                state_rows=state_rows,
+                row_bytes=layout.row_bytes,
+            )
+            assert max_pages == (min(total_mem, 160 << 30) // pbytes)
+            assert max_rows == (min(total_mem, 64 << 30) // layout.row_bytes)
+            for granularity in (2 << 20, 32 << 20):
+                def _align(n: int, g: int = granularity) -> int:
+                    return -(-n // g) * g
+
+                persistent_va = _align(min(total_mem, 1 << 38))
+                rows_va = _align(max_rows * layout.row_bytes)
+                kv_va = sum(_align(max_pages * shape[0]) for _, shape in specs)
+                assert persistent_va + rows_va + kv_va <= va_upper_half
+
+        # Explicitly requested pages exceeding the 160 GiB VA cap are still honored.
+        huge_pages = (160 << 30) // pbytes + 17
+        capped_pages, _ = glm5_bootstrap._dynamic_va_limits(
+            gb300_mem,
+            pages=huge_pages,
+            pbytes=pbytes,
+            state_rows=state_rows,
+            row_bytes=layout.row_bytes,
+        )
+        assert capped_pages == huge_pages
+
+    # Also verify prepare_rank passes the 160 GiB page cap and 64 GiB row cap into ContinuationPool.allocate.
+    class _StopAfterPool(RuntimeError):
+        pass
+
+    class _DummyStorage:
+        host_allocate = staticmethod(lambda *a, **kw: SimpleNamespace(device_view=torch.zeros((1,), dtype=torch.uint8)))
+
+        @contextmanager
+        def transient(self, *, allow_pinned: bool = False):
+            del allow_pinned
+            yield
+
+    captured: dict[str, int] = {}
+
+    class _SpyPool:
+        @classmethod
+        def allocate(cls, *a, maximum_pages=None, maximum_rows=None, **kw):
+            del a, kw
+            captured["maximum_pages"] = int(maximum_pages)
+            captured["maximum_rows"] = int(maximum_rows)
+            raise _StopAfterPool()
+
+    placement_json = json.dumps({"default": {"counts": [256, 0, 0]}, "dynamic_mover": {"enabled": False}})
+    prep_cfg = glm5_bootstrap.PreparationConfig(
+        parameters=Glm5Parameters(
+            max_concurrency=1,
+            prefill_chunk=64,
+            speculation=None,
+            tier_placement_json=placement_json,
+        ),
+        devices=(0,),
+        context=256,
+        pages=4,
+        chat_template={"text": "", "sha256": "0" * 64},
+    )
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "mem_get_info", lambda _d: (gb300_mem // 2, gb300_mem))
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(metadata_path=tmp_path, shards=()),
+    )
+    monkeypatch.setattr(Glm5Config, "load", classmethod(lambda cls, _p: cfg))
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "load_rank0_weights",
+        lambda *a, **kw: SimpleNamespace(layers=(), mtp=None, draft=None, head=torch.zeros((1, 1)), allocated_bytes=0),
+    )
+    monkeypatch.setattr(glm5_bootstrap, "ContinuationPool", _SpyPool)
+    monkeypatch.setattr(glm5_bootstrap, "release_unused", lambda: None)
+
+    with pytest.raises(_StopAfterPool):
+        glm5_bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, progress=None, core_storage=_DummyStorage())
+
+    expected_pbytes = page_bytes(cfg, mtp=False, index_share_for_mtp_iteration=True, draft_config=None)
+    expected_layout = continuation_layout(cfg, mtp=False, index_share_for_mtp_iteration=True, draft_config=None)
+    assert captured["maximum_pages"] == (160 << 30) // expected_pbytes
+    assert captured["maximum_rows"] == (64 << 30) // expected_layout.row_bytes
