@@ -243,16 +243,20 @@ class Glm5Parameters(RecipeParameters):
     def _resolved_placement(self):
         from hyperflare_recipes.components.three_tier_moe import (
             DEFAULT_TP1_PARALLAX_COUNTS,
+            DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS,
             DEFAULT_TP1_PARALLAX_MOVER,
             resolve_tier_placement,
         )
 
         moe_layers = (*_TARGET_MOE_LAYERS, _MTP_LAYER) if self.is_legacy_mtp else _TARGET_MOE_LAYERS
+        default_counts = (
+            DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS if self.is_dflash2 else DEFAULT_TP1_PARALLAX_COUNTS
+        )
         return resolve_tier_placement(
             self.tier_placement_json,
             moe_layer_indices=moe_layers,
             num_experts=256,
-            default_counts=DEFAULT_TP1_PARALLAX_COUNTS,
+            default_counts=default_counts,
             default_dynamic_mover=DEFAULT_TP1_PARALLAX_MOVER,
         )
 
