@@ -384,6 +384,15 @@
     this entry once the full 19-case suite is also confirmed on the calibrated
     snapshot.
 
+[ ] Qualify GLM-5 / GLM-5.3 single-GPU SM103 Parallax (`glm5`, `glm-5.3-nvfp4`)
+    on NVIDIA DGX Station GB300 (`SM103`): run Layer-2 CUDA numerical parity
+    tests (`tests/recipes/test_glm5_parallax_cuda.py`), execute post-rebase
+    Layer-3 `ignition export` + `flare run` across both default legacy L=78 MTP
+    and SM103-native DFlash2 modes, and add a `qualify/` parity harness for
+    `recipes/glm5`. docs/models/glm5.md lists the pending qualification cell.
+    Close when Layer-2 parity and end-to-end GB300 export/serve pass and
+    docs/models/glm5.md is updated.
+
 [ ] Audit and anchor remaining `ExternalStream` dual-stream overlap helpers and
     `ConcurrentGatherShards` call sites if TorchInductor sinks their forks
     (unverified paths, not yet confirmed sinks): `ConcurrentAllReduce.start`,

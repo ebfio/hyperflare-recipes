@@ -1,0 +1,1549 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Offline CPU contract tests for GLM-5 / GLM-5.3 1-GPU GB300 SM103 Parallax."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from functools import partial
+import gc
+import inspect
+import json
+import struct
+import sys
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+from hyperflare_recipes.components import dflash2, moe_sm103, sm103_nvfp4_csf_moe as csf_moe, three_tier_moe
+from hyperflare_recipes.components.dflash2 import DraftAttention
+from hyperflare_recipes.components.fp8_indexer import (
+    PreparedFP8Indexer,
+    PreparedGlmDsaFP8Indexer,
+    PreparedSparseIndexer,
+    build_glm_dsa_indexer_schedule,
+    norm_rope_and_write_fp8_index_keys,
+    rope_index_queries,
+)
+from hyperflare_recipes.components.glm_nsa_mla_sm103 import (
+    apply_interleaved_rope_reference,
+    compute_glm_dsa_inv_freq,
+)
+from hyperflare_recipes.components.handle_registry import WeakHandleRegistry
+from hyperflare_recipes.components.kuiper_megamoe import glm53_megamoe as mega_mod
+from hyperflare_recipes.components.sm103_dflash2 import (
+    Sm103DraftAttention,
+    sm103_dflash2_gqa,
+)
+from hyperflare_recipes.components.sm103_expert_mover import (
+    LAYER_DESC_BYTES,
+    PREDICTOR_STATE_BYTES,
+    QUEUE_HEADER_BYTES,
+    SCALAR_SWAP_DESC_BYTES,
+    MoverHbmPlaneAdapter,
+    PredictorConfig,
+    adapt_mover_hbm_weights,
+    pack_layer_mover_desc,
+    pack_predictor_layer_state,
+    pack_scalar_swap_desc,
+    register_mover_binding,
+    release_mover_binding,
+    resolve_mover_binding,
+)
+from hyperflare_recipes.components.three_tier_moe import (
+    DEFAULT_TP1_PARALLAX_COUNTS,
+    PARALLAX_BODY_ARENA_BYTES,
+    LayerTierPlacement,
+    ParallaxPrefillStager,
+    build_sparse_host_row_mapping,
+    create_kuiper_mega_runtime,
+    kuiper_mega_enabled,
+    parallax_prefill_stager_bytes,
+    parallax_prefill_stager_rows,
+    resolve_tier_placement,
+)
+from hyperflare_recipes.recipes import recipes
+from hyperflare_recipes.recipes.glm5.attention import token_slots_from_pages
+from hyperflare_recipes.recipes.glm5.config import Glm5Config
+from hyperflare_recipes.recipes.glm5.frontend import ASSETS as GLM5_ASSETS, chat_template_asset
+from hyperflare_recipes.recipes.glm5.recipe import (
+    RECIPE as GLM5_RECIPE,
+    Glm5Parameters,
+    _exact_page_bytes,
+    _exact_state_row_bytes,
+)
+from ignition.errors import UsageError
+from ignition.parameters import ParameterContext
+
+
+def test_glm5_recipe_registered_tp1_parallax():
+    all_recipes = recipes()
+    names = [r.name for r in all_recipes]
+    assert "glm5" in names
+    # glm5 is appended after existing recipes so CLI supported-model prefixes stay stable.
+    assert names.index("glm53") < names.index("glm5")
+    assert set(GLM5_RECIPE.ranks) == {1}
+    assert set(GLM5_RECIPE.plain_ranks) == {1}
+    assert GLM5_RECIPE.served_model_name == "GLM-5.3"
+    ckpt = GLM5_RECIPE.checkpoints[0]
+    assert ckpt.alias == "glm-5.3-nvfp4"
+    assert ckpt.revision == "db7d7d4f8803dc8599d4e97574bb43f8a7f8a333"
+    assert ckpt.stored_bytes == 464_823_042_096
+
+    assert kuiper_mega_enabled(1, enabled=True) is True
+    assert kuiper_mega_enabled(1, enabled=False) is False
+    assert kuiper_mega_enabled(2, enabled=True) is False
+
+
+def test_glm5_dsa_indexer_schedule_kv_accounting():
+    sched = build_glm_dsa_indexer_schedule({}, include_mtp=True, index_share_for_mtp_iteration=True)
+    assert sched.num_target_layers == 78
+    assert sched.num_mla_caches == 79
+    assert len(sched.full_target_layers) == 21
+    assert sched.full_target_layers == (0, *range(1, 78, 4))
+    assert sched.num_index_caches == 21
+    assert sched.kv_bytes_per_token == 79 * 656 + 21 * 132
+    assert _exact_page_bytes(mtp=True, index_share_mtp=True) == 64 * sched.kv_bytes_per_token
+
+    sched_no_share = build_glm_dsa_indexer_schedule({}, include_mtp=True, index_share_for_mtp_iteration=False)
+    assert sched_no_share.num_index_caches == 22
+    assert _exact_page_bytes(mtp=True, index_share_mtp=False) == 64 * sched_no_share.kv_bytes_per_token
+
+    assert _exact_page_bytes(mtp=False, index_share_mtp=True) == 64 * (78 * 656 + 21 * 132)
+    assert _exact_state_row_bytes(mtp=True, index_share_mtp=True, dflash2=False) > 0
+    assert _exact_state_row_bytes(mtp=True, index_share_mtp=True, dflash2=True) > _exact_state_row_bytes(
+        mtp=False, index_share_mtp=True, dflash2=False
+    )
+
+
+def test_glm5_parameters_default_tp1_parallax_and_validation():
+    params = GLM5_RECIPE.parameters
+    assert isinstance(params, Glm5Parameters)
+    assert not hasattr(params, "asymmetric_primary")
+    assert params.mega_moe is True
+    assert params.mega_lane_clusters == 4
+    assert params.mega_steal is False
+
+    # Omitting --tier-placement-json enables TP1 Parallax dynamic mover by default.
+    placement = params._resolved_placement()
+    assert (placement.max_tier1_experts, placement.max_tier2_experts, placement.max_tier3_experts) == (
+        DEFAULT_TP1_PARALLAX_COUNTS
+    )
+    assert placement.dynamic_mover.enabled is True
+    assert placement.dynamic_mover.movable_slots == 32
+    assert placement.dynamic_mover.spare_slots == 1
+    assert placement.dynamic_mover.resolved_max_score_multiplier(is_tp1_parallax=True) == 0
+
+    ctx = ParameterContext(world_size=1)
+    params.validate(ctx)
+
+    with pytest.raises(UsageError, match="world_size=1"):
+        params.validate(ParameterContext(world_size=2))
+
+    bad_tier2 = Glm5Parameters(tier_placement_json=json.dumps({"default": {"counts": [128, 32, 96]}}))
+    with pytest.raises(UsageError, match="Tier-2"):
+        bad_tier2.validate(ctx)
+
+    bad_lanes = Glm5Parameters(mega_lane_clusters=0)
+    with pytest.raises(UsageError, match="--mega-lane-clusters"):
+        bad_lanes.validate(ctx)
+
+    # adjust_weights_bytes preserves checkpoint device_bytes at baseline and applies exact deltas.
+    base_bytes = GLM5_RECIPE.checkpoints[0].device_bytes
+    assert params.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+    no_mega = Glm5Parameters(speculation=params.speculation, mega_moe=False)
+    assert no_mega.adjust_weights_bytes(base_bytes, ctx) == base_bytes - (46 << 20)
+
+
+def test_sm103_mover_layer_desc_and_scalar_swap_abi():
+    assert LAYER_DESC_BYTES == 192
+    assert QUEUE_HEADER_BYTES == 270784
+    assert PREDICTOR_STATE_BYTES == 128
+    assert SCALAR_SWAP_DESC_BYTES == 48
+
+    sdesc = pack_scalar_swap_desc(
+        host_scalars_ptr=0x1000,
+        hbm_output1_scale_ptr=0x2000,
+        hbm_output1_gate_scale_ptr=0x3000,
+        hbm_output2_scale_ptr=0x4000,
+        hbm_gate_alpha_ptr=0x5000,
+    )
+    assert len(sdesc) == SCALAR_SWAP_DESC_BYTES
+
+    ldesc = pack_layer_mover_desc(
+        host_plane_ptrs=(0x10, 0x20, 0x30, 0x40),
+        hbm_plane_ptrs=(0x50, 0x60, 0x70, 0x80),
+        plane_row_bytes=(16, 16, 16, 16),
+        live_slot_map_ptr=0x90,
+        slot_owner_ptr=0xA0,
+        layer_epoch_ptr=0xB0,
+        num_experts=256,
+        num_hbm_slots=135,
+        num_host_experts=154,
+        scalar_swap_desc_ptr=0xDEAD0000,
+    )
+    assert len(ldesc) == LAYER_DESC_BYTES
+    assert struct.unpack_from("<Q", ldesc, 184)[0] == 0xDEAD0000
+
+    pstate = pack_predictor_layer_state(
+        scores_ptr=0x100,
+        last_seen_ptr=0x200,
+        born_ptr=0x300,
+        cooldown_ptr=0x400,
+        init_clock=64,
+        layer_idx=0,
+        config=PredictorConfig(max_score_multiplier=0),
+        num_host_experts=154,
+    )
+    assert len(pstate) == PREDICTOR_STATE_BYTES
+    assert struct.unpack_from("<I", pstate, 76)[0] == 0
+
+    # Explicit HBM weight adapter rejects unknown types deterministically and adapts TRT-LLM bundles.
+    t = torch.empty((1,), dtype=torch.uint8)
+    s = torch.empty((1,), dtype=torch.float32)
+    trtllm_bundle = SimpleNamespace(
+        w13=t,
+        w13_scale=t,
+        w2=t,
+        w2_scale=t,
+        output1_scale=s,
+        output1_gate_scale=s,
+        output2_scale=s,
+        gate_alpha=s,
+    )
+    adapted = adapt_mover_hbm_weights(trtllm_bundle)
+    assert isinstance(adapted, MoverHbmPlaneAdapter)
+    assert len(adapted.planes) == 4
+    assert adapted.scalar_tensors is not None and len(adapted.scalar_tensors) == 4
+    with pytest.raises(TypeError, match="unsupported HBM weights type"):
+        adapt_mover_hbm_weights(object())
+
+
+def test_weak_handle_registry_and_mover_refcount():
+    class _Dummy:
+        pass
+
+    reg: WeakHandleRegistry[_Dummy] = WeakHandleRegistry("dummy")
+    obj = _Dummy()
+    h1 = reg.register(obj, deduplicate=True)
+    h2 = reg.register(obj, deduplicate=True)
+    assert h1 == h2
+    assert reg.resolve(h1) is obj
+    reg.release(h1)
+    assert reg.resolve(h1) is obj
+    reg.release(h2)
+    assert reg.get(h1) is None
+    with pytest.raises(RuntimeError, match="unknown dummy handle"):
+        reg.resolve(h1)
+
+    # GC also clears unleased weak entries and their deduplicated _leases automatically (no leak).
+    ephemeral = _Dummy()
+    h3 = reg.register(ephemeral, deduplicate=True)
+    assert reg.get(h3) is ephemeral
+    assert h3 in reg._leases
+    del ephemeral
+    gc.collect()
+    assert reg.get(h3) is None
+    assert h3 not in reg._leases
+
+    # Public rebind() updates explicit handles without mutating private _entries directly.
+    target_a, target_b = _Dummy(), _Dummy()
+    assert reg.rebind(99, target_a) == 99
+    assert reg.resolve(99) is target_a
+    assert reg.rebind(99, target_b) == 99
+    assert reg.resolve(99) is target_b
+
+    # Shared cached mover bindings stay registered until every runtime owner releases its lease.
+    binding = _Dummy()
+    bh1 = register_mover_binding(binding)
+    bh2 = register_mover_binding(binding)
+    assert bh1 == bh2
+    assert resolve_mover_binding(bh1) is binding
+    release_mover_binding(bh1)
+    assert resolve_mover_binding(bh1) is binding
+    release_mover_binding(bh2)
+    with pytest.raises(RuntimeError, match="unknown SM103 mover binding handle"):
+        resolve_mover_binding(bh1)
+
+
+def test_fp8_indexer_default_selector_and_dflash2_public_interface():
+    # Shared PreparedFP8Indexer must default to PreparedSparseIndexer (never silently divert SM103 callers).
+    init_sig = inspect.signature(PreparedFP8Indexer.__init__)
+    assert init_sig.parameters["selector_cls"].default is PreparedSparseIndexer
+
+    # DraftAttention and Sm103DraftAttention expose explicit public capability attributes and signatures
+    # without private capability-sniffing attributes or retained ScratchArena views.
+    for cls in (DraftAttention, Sm103DraftAttention):
+        assert cls.accepts_shared_inverse is True
+        assert cls.accepts_rotary_cos_sin is True
+        assert "inverse" in inspect.signature(cls.__init__).parameters
+        assert "rotary_cos_sin" in inspect.signature(cls.__call__).parameters
+        assert "rotary_cos_sin" in inspect.signature(cls.project).parameters
+        assert not hasattr(cls, "_accepts_shared_inverse")
+        assert not hasattr(cls, "_accepts_rotary_cos_sin")
+    assert not hasattr(Sm103DraftAttention, "_bind_gqa_scratch")
+
+
+def test_dflash2_prepared_draft_preserves_non_gqa_kimi31_attention_factory(monkeypatch):
+    """Regression test for Blocker #1: non-GQA attention_factory (kimi31 shape) needs no .attention/.inverse."""
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+
+    batch, block, hidden, vocab = 1, 4, 32, 64
+    tokens = batch * block
+    # Kimi31 DFlash2Config intentionally has NO `.attention` attribute.
+    draft_cfg = SimpleNamespace(
+        block_size=block,
+        text=dict(
+            hidden_size=hidden,
+            intermediate_size=64,
+            vocab_size=vocab,
+            rms_norm_eps=1e-6,
+            dflash_config=dict(conv_kernel_size=2, conv_group_size=16, selector_top_k=8),
+        ),
+    )
+    shard = TensorParallelShard(0, 1)
+    scratch = SimpleNamespace(
+        tokens=tokens,
+        block_size=block,
+        vocabulary_size=vocab,
+        local_vocabulary_size=vocab,
+        hidden_size=hidden,
+        logit_shape=(tokens, vocab),
+    )
+    templates = SimpleNamespace(
+        local_embedding=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        embedding=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        normalized=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        convolution={"before": torch.zeros((tokens, hidden), dtype=torch.bfloat16)},
+        mlp=SimpleNamespace(
+            gate_up=torch.zeros((tokens, 128), dtype=torch.bfloat16),
+            intermediate=torch.zeros((tokens, 64), dtype=torch.bfloat16),
+            output=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        ),
+        output=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        hidden=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        local_logits=torch.zeros((tokens, vocab), dtype=torch.bfloat16),
+        gathered_logits=torch.zeros((tokens, vocab), dtype=torch.bfloat16),
+    )
+    layer0 = SimpleNamespace(
+        input_norm=torch.ones(hidden, dtype=torch.bfloat16),
+        post_attention_norm=torch.ones(hidden, dtype=torch.bfloat16),
+        attention_conv=object(),
+        mlp_conv=object(),
+        mlp=object(),
+    )
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=draft_cfg),
+        shard=shard,
+        draft=SimpleNamespace(layers=(layer0,), norm=torch.ones(hidden, dtype=torch.bfloat16), selector=None),
+    )
+    metadata = SimpleNamespace(
+        starts=torch.zeros(batch, dtype=torch.int64),
+        token_ids=torch.zeros(tokens, dtype=torch.int64),
+        live_counts=torch.tensor([tokens, batch], dtype=torch.int32),
+        sample_indices=torch.arange(tokens, dtype=torch.int64),
+        positions=torch.arange(tokens, dtype=torch.int64),
+    )
+
+    attn_calls = []
+
+    class _KimiLikeMlaAttention:
+        """Accepts neither `inverse=` in __init__ nor `rotary_cos_sin=` in __call__, with no `.inverse` attr."""
+
+        def __init__(self, index, layer_w, source, config, shard_in, scratch_in, meta, pool, *,
+                     runtime, coordinator, session, name, workspace, latent_runtime):
+            self.latent_runtime = latent_runtime
+
+        def __call__(self, source, metadata):
+            attn_calls.append(tuple(source.shape))
+            return source
+
+    class _FakeIdentityOp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+        def prepare(self, x):
+            return x, None
+
+        def finish(self, x, _coeff):
+            return x
+
+        def can_fuse_residual_norm(self, *args, **kwargs):
+            return False
+
+        def __call__(self, x, *args, **kwargs):
+            return x
+
+    class _FakeEmbed(_FakeIdentityOp):
+        def __call__(self, token_ids, num_rows=None):
+            return torch.ones((token_ids.shape[0], hidden), dtype=torch.bfloat16)
+
+    class _FakeHead(_FakeIdentityOp):
+        def __call__(self, x):
+            return torch.zeros((x.shape[0], vocab), dtype=torch.bfloat16)
+
+    class _FakeSelector(_FakeIdentityOp):
+        def prepare_features(self, hidden_in):
+            return hidden_in
+
+    monkeypatch.setattr(dflash2, "PreparedShardedEmbedding", _FakeEmbed)
+    monkeypatch.setattr(dflash2, "PreparedGroupedConvolution", _FakeIdentityOp)
+    monkeypatch.setattr(dflash2, "PreparedMLP", _FakeIdentityOp)
+    monkeypatch.setattr(dflash2, "PreparedAllReduce", _FakeIdentityOp)
+    monkeypatch.setattr(dflash2, "PreparedVocabularyProjection", _FakeHead)
+    monkeypatch.setattr(dflash2, "PreparedCandidateSelector", _FakeSelector)
+
+    draft = dflash2.PreparedDraft(
+        weights,
+        scratch,
+        metadata,
+        pool=None,
+        runtime=None,
+        vocabulary_runtime=None,
+        embedding_runtime=None,
+        coordinator=None,
+        session=None,
+        name="kimi31_compat",
+        workspace=None,
+        embedding=torch.zeros((vocab, hidden), dtype=torch.bfloat16),
+        head=torch.zeros((vocab, hidden), dtype=torch.bfloat16),
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+        attention_factory=partial(_KimiLikeMlaAttention, latent_runtime="ok"),
+        templates=templates,
+    )
+    logits, selector_features, aux = draft(metadata)
+    assert attn_calls == [(tokens, hidden)]
+    assert logits.shape == (tokens, vocab)
+    assert selector_features.shape == (batch, block, hidden)
+    assert aux["head_hidden"].shape == (batch, block, hidden)
+
+
+def test_fp8_indexer_rope_non_aliasing_and_write_keys_only():
+    """Verify Blocker #4 non-aliasing guards + CPU RoPE math and Should-Fix #3 write_keys_only."""
+    torch.manual_seed(11)
+    rows = 4
+    inv_freq = compute_glm_dsa_inv_freq(device="cpu")
+    positions = torch.tensor([0, 7, -1, 128], dtype=torch.int32)
+    q = torch.randn((rows, 32, 128), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="in-place aliasing"):
+        rope_index_queries(q, positions, inv_freq, out=q)
+
+    q_out = torch.empty_like(q)
+    rot_q = rope_index_queries(q, positions, inv_freq, out=q_out)
+    assert rot_q is q_out
+    ref_q_head = apply_interleaved_rope_reference(q[:, :, :64], positions, inv_freq)
+    torch.testing.assert_close(rot_q[:, :, :64], ref_q_head, rtol=0, atol=0)
+    torch.testing.assert_close(rot_q[:, :, 64:], q[:, :, 64:], rtol=0, atol=0)
+    assert (rot_q[2, :, :64] == 0).all()
+
+    raw_k = torch.randn((rows, 128), dtype=torch.bfloat16)
+    w = torch.ones((128,), dtype=torch.bfloat16)
+    b = torch.zeros((128,), dtype=torch.bfloat16)
+    slots = torch.tensor([0, 5, -1, 65], dtype=torch.int64)
+    cache = torch.zeros((2, 64 * 132), dtype=torch.uint8)
+
+    with pytest.raises(ValueError, match="in-place aliasing"):
+        norm_rope_and_write_fp8_index_keys(raw_k, w, b, 1e-6, positions, inv_freq, slots, cache, out=raw_k)
+
+    k_out = torch.empty_like(raw_k)
+    res_k = norm_rope_and_write_fp8_index_keys(raw_k, w, b, 1e-6, positions, inv_freq, slots, cache, out=k_out)
+    assert res_k is k_out
+    normed = torch.nn.functional.layer_norm(raw_k.float(), (128,), w.float(), b.float(), eps=1e-6).to(torch.bfloat16)
+    ref_k = torch.cat((apply_interleaved_rope_reference(normed[:, :64], positions, inv_freq), normed[:, 64:]), dim=-1)
+    torch.testing.assert_close(res_k, ref_k, rtol=0, atol=0)
+
+    # PreparedGlmDsaFP8Indexer.write_keys_only skips query projections and top-k selectors completely.
+    idx = PreparedGlmDsaFP8Indexer.__new__(PreparedGlmDsaFP8Indexer)
+    wk_calls = []
+
+    def _fail(*_a, **_kw):
+        raise AssertionError("write_keys_only must not invoke query projections or selectors")
+
+    idx.wk = lambda src: (wk_calls.append(src.shape), raw_k)[1]
+    idx.wq_b = _fail
+    idx.weights_proj = _fail
+    idx.selectors = (_fail,)
+    idx.k_norm_weight = w
+    idx.k_norm_bias = b
+    idx.eps = 1e-6
+    idx.inv_freq = inv_freq
+    idx.attention_scaling = 1.0
+    idx.cache = torch.zeros_like(cache)
+    idx.write_keys_only(torch.zeros((rows, 16), dtype=torch.bfloat16), positions, slots)
+    assert wk_calls == [(rows, 16)]
+    torch.testing.assert_close(idx.cache, cache, rtol=0, atol=0)
+
+
+def test_glm5_bootstrap_transient_scopes_allow_pinned(tmp_path: Path, monkeypatch):
+    """Regression test for Blocker #2: glm5 bootstrap passes allow_pinned=True on state & tune transient scopes."""
+    from hyperflare_recipes.recipes.glm5 import bootstrap as glm5_bootstrap
+    from hyperflare_recipes.recipes.glm5.config import Glm5Config
+
+    class _StopAfterTune(RuntimeError):
+        pass
+
+    class _RecordingStorage:
+        def __init__(self):
+            self.calls: list[bool] = []
+            self.host_allocate = lambda *a, **kw: SimpleNamespace(device_view=torch.zeros((1,), dtype=torch.uint8))
+
+        @contextmanager
+        def transient(self, *, allow_pinned: bool = False):
+            self.calls.append(allow_pinned)
+            yield
+
+    cfg = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "num_hidden_layers": 4,
+            "first_k_dense_replace": 3,
+            "num_nextn_predict_layers": 0,
+        }
+    )
+    placement_json = json.dumps({
+        "default": {"counts": [256, 0, 0]},
+        "dynamic_mover": {"enabled": False},
+    })
+    prep_cfg = glm5_bootstrap.PreparationConfig(
+        parameters=Glm5Parameters(
+            max_concurrency=1,
+            prefill_chunk=64,
+            speculation=None,
+            tier_placement_json=placement_json,
+        ),
+        devices=(0,),
+        context=256,
+        pages=4,
+        chat_template={"text": "", "sha256": "0" * 64},
+    )
+    with pytest.raises(ValueError, match="256-aligned"):
+        glm5_bootstrap.PreparationConfig(
+            parameters=Glm5Parameters(
+                max_concurrency=1,
+                prefill_chunk=64,
+                speculation=None,
+                tier_placement_json=placement_json,
+            ),
+            devices=(0,),
+            context=128,
+            pages=4,
+            chat_template={"text": "", "sha256": "0" * 64},
+        )
+
+    class _FakeSession:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def register_scratch(self, _arena):
+            pass
+
+        def register_benchmark_resource(self, *a, **kw):
+            pass
+
+        def tune(self, **kw):
+            raise _StopAfterTune()
+
+    class _FakeArena:
+        nbytes = 0
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def release_preparation(self):
+            pass
+
+    class _FakeDecoder:
+        def __init__(self, *a, **kw):
+            pass
+
+        def export_zero_ranges(self):
+            return ()
+
+    class _FakePool:
+        backing = torch.zeros((1,), dtype=torch.uint8)
+        memory_capacity = torch.zeros((2,), dtype=torch.int64)
+        page_bytes = 64
+
+        @classmethod
+        def allocate(cls, *a, **kw):
+            return cls()
+
+        def clear_for_preparation(self):
+            pass
+
+        def trailing_pages(self):
+            return ()
+
+    class _FakeState:
+        @classmethod
+        def allocate(cls, *a, **kw):
+            return SimpleNamespace(
+                __dataclass_fields__={},
+                buffers=lambda: {},
+                requests=None,
+                grammar_mask=torch.zeros((1,), dtype=torch.int32),
+                page_tables=torch.zeros((1, 2), dtype=torch.int32),
+                nbytes=0,
+            )
+
+    orig_zeros = torch.zeros
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "mem_get_info", lambda _d: (1 << 34, 1 << 35))
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        glm5_bootstrap.torch,
+        "zeros",
+        lambda *a, **kw: orig_zeros(*a, dtype=kw.get("dtype", torch.float32)),
+    )
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(metadata_path=tmp_path, shards=()),
+    )
+    monkeypatch.setattr(Glm5Config, "load", classmethod(lambda cls, _p: cfg))
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "load_rank0_weights",
+        lambda *a, **kw: SimpleNamespace(
+            layers=(), mtp=None, draft=None, head=orig_zeros((1, 1)), allocated_bytes=0
+        ),
+    )
+    monkeypatch.setattr(glm5_bootstrap, "ContinuationPool", _FakePool)
+    monkeypatch.setattr(glm5_bootstrap, "DeviceRequestState", _FakeState)
+    monkeypatch.setattr(glm5_bootstrap, "BatchInputs", _FakeState)
+    monkeypatch.setattr(glm5_bootstrap, "AdmissionBuffers", _FakeState)
+    monkeypatch.setattr(glm5_bootstrap, "StateCommands", _FakeState)
+    monkeypatch.setattr(glm5_bootstrap, "CompletionOutputs", _FakeState)
+    monkeypatch.setattr(glm5_bootstrap, "Metadata", _FakeState)
+    monkeypatch.setattr(glm5_bootstrap, "PreparedBatch", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "build_rotary_inv_freq", lambda _c, _d: torch.ones((32,), dtype=torch.float32))
+    monkeypatch.setattr(glm5_bootstrap, "RecordedPreparationSession", _FakeSession)
+    monkeypatch.setattr(glm5_bootstrap, "ScratchArena", _FakeArena)
+    monkeypatch.setattr(glm5_bootstrap, "Glm5Scratch", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace(rows=lambda *x: None)))
+    monkeypatch.setattr(glm5_bootstrap, "PreparedGlm5Decoder", _FakeDecoder)
+    monkeypatch.setattr(glm5_bootstrap, "PreparedGeneration", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PreparedScoredPrefill", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PreparedResume", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PreparedMaintenance", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PromptScoring", SimpleNamespace(allocate=lambda *a, **kw: None))
+    monkeypatch.setattr(glm5_bootstrap, "release_unused", lambda: None)
+
+    storage = _RecordingStorage()
+    with pytest.raises(_StopAfterTune):
+        glm5_bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, progress=None, core_storage=storage)
+    assert storage.calls == [False, True, True]
+
+
+def test_parallax_prefill_stager_register_layer_bounds():
+    stager = ParallaxPrefillStager.__new__(ParallaxPrefillStager)
+    stager.max_staged_rows = 126
+    stager.max_host_experts = 154
+    stager.max_r0_experts = 256
+    stager.layers = {}
+
+    good_t3 = SimpleNamespace(grace_preformatted_trtllm=True, trtllm=object())
+    good_dyn = SimpleNamespace(max_cold=122, num_host_experts=154, num_r0_experts=256)
+    stager.register_layer(3, good_t3, good_dyn)
+    assert stager.layers[3] == (good_t3, good_dyn)
+
+    with pytest.raises(ValueError, match="preformatted TrtllmNvfp4Experts"):
+        stager.register_layer(4, SimpleNamespace(grace_preformatted_trtllm=False, trtllm=None), good_dyn)
+    with pytest.raises(ValueError, match="max_staged_rows"):
+        stager.register_layer(5, good_t3, SimpleNamespace(max_cold=127, num_host_experts=154, num_r0_experts=256))
+    with pytest.raises(ValueError, match="max_host_experts"):
+        stager.register_layer(6, good_t3, SimpleNamespace(max_cold=122, num_host_experts=155, num_r0_experts=256))
+    with pytest.raises(ValueError, match="max_r0_experts"):
+        stager.register_layer(7, good_t3, SimpleNamespace(max_cold=122, num_host_experts=154, num_r0_experts=257))
+
+
+def test_token_slots_from_pages_rejects_negative_and_oob_positions():
+    # 2 page columns * 64 tokens/page = valid logical positions [0, 128).
+    page_table = torch.tensor(
+        [
+            [5, 9],
+            [5, 9],
+            [5, 9],
+            [5, 9],
+            [5, 9],
+            [5, 9],
+        ],
+        dtype=torch.int32,
+    )
+    positions = torch.tensor([-1, 0, 63, 64, 127, 128], dtype=torch.int32)
+    slots = token_slots_from_pages(positions, page_table)
+    assert slots.tolist() == [-1, 5 * 64 + 0, 5 * 64 + 63, 9 * 64 + 0, 9 * 64 + 63, -1]
+
+    # Unmapped page entry (-1) also produces -1.
+    unmapped = torch.tensor([[5, -1]], dtype=torch.int32)
+    assert token_slots_from_pages(torch.tensor([70], dtype=torch.int32), unmapped).tolist() == [-1]
+
+
+def test_build_sparse_host_row_mapping_invariants():
+    layer_place = LayerTierPlacement(
+        layer_idx=3,
+        num_experts=256,
+        tier1_hbm=tuple(range(134)),
+        tier2_rtx=(),
+        tier3_grace=tuple(range(134, 256)),
+    )
+    mapping = build_sparse_host_row_mapping(layer_place, movable_slots=32, spare_slots=1)
+    assert mapping.pinned_count == 102
+    assert mapping.movable_count == 32
+    assert mapping.num_host_experts == 154
+    assert mapping.num_r0_experts == 256
+    assert mapping.num_hbm_slots == 135
+    assert mapping.max_cold == 122
+    assert sorted(mapping.global_to_r0) == list(range(256))
+    # Movable experts [0..32) occupy HBM slots [102..134) and host rows [0..32).
+    assert mapping.live_slot_map[:32] == tuple(range(102, 134))
+    # Cold experts [32..154) start off-HBM (-1) and occupy host rows [32..154).
+    assert all(slot == -1 for slot in mapping.live_slot_map[32:154])
+    # Pinned experts [154..256) occupy HBM slots [0..102) and have no host row (-1).
+    assert mapping.live_slot_map[154:] == tuple(range(102))
+    assert all(row == -1 for row in mapping.r0_to_host_row[154:])
+    # Spare slot 134 starts unowned.
+    assert mapping.slot_owner[134] == -1
+
+
+def test_parallax_placement_and_prefill_stager_budget(tmp_path: Path):
+    placement_file = tmp_path / "parallax_134_0_122.json"
+    placement_file.write_text(json.dumps({
+        "default": {"counts": [134, 0, 122]},
+        "dynamic_mover": {"enabled": True, "movable_slots": 32, "spare_slots": 1, "max_score_multiplier": 0},
+    }))
+    placement = resolve_tier_placement(placement_file, moe_layer_indices=tuple(range(3, 78)), num_experts=256)
+    assert placement.max_tier2_experts == 0
+    assert placement.max_tier3_experts == 122
+    assert placement.max_host_experts == 154
+    rows = parallax_prefill_stager_rows(122, 154, spare_slots=1)
+    assert rows == 126
+    assert parallax_prefill_stager_bytes(rows) < (3 << 30)
+    assert PARALLAX_BODY_ARENA_BYTES > 0
+
+
+def test_parallax_v2_138_0_118_codec_layout(tmp_path: Path):
+    from hyperflare_recipes.recipes.glm5.contract import checkpoint_encoding
+    from ignition.preparation import contract as c
+
+    placement_file = tmp_path / "parallax_138_0_118.json"
+    placement_file.write_text(json.dumps({
+        "default": {"counts": [138, 0, 118]},
+        "dynamic_mover": {"enabled": True, "movable_slots": 32, "spare_slots": 1, "max_score_multiplier": 0},
+    }))
+    placement = resolve_tier_placement(placement_file, moe_layer_indices=tuple(range(3, 78)), num_experts=256)
+    assert placement.max_tier1_experts == 138
+    assert placement.max_tier2_experts == 0
+    assert placement.max_tier3_experts == 118
+    assert placement.max_r0_experts == 256
+    assert placement.max_tier1_experts + placement.dynamic_mover.spare_slots == 139
+    assert placement.max_host_experts == 150
+    assert parallax_prefill_stager_rows(118, 150, spare_slots=1) == 122
+
+    assert checkpoint_encoding("cache.layer0.index_page", "torch.uint8", (64 * 132,)) == c.CodecEncoding.INDEX_132
+    assert checkpoint_encoding("layer0.index_page", "torch.uint8", (64 * 132,)) == c.CodecEncoding.INDEX_132
+    assert checkpoint_encoding("draft0.key", "torch.float8_e4m3fn", (2048, 8, 128)) == c.CodecEncoding.FP8_PAGE_512
+    assert checkpoint_encoding("draft5.value", "torch.float8_e4m3fn", (2048, 8, 128)) == c.CodecEncoding.FP8_PAGE_512
+    assert checkpoint_encoding("last_hidden", "torch.bfloat16", (6144,)) == c.CodecEncoding.BFLOAT16
+    assert checkpoint_encoding("layer0.latent_page", "torch.uint8", (64 * 656,)) == c.CodecEncoding.BYTES
+    assert checkpoint_encoding("consumed_tokens", "torch.int64", (1,)) == c.CodecEncoding.BYTES
+
+
+def test_glm5_frontend_template_patch_fail_closed(tmp_path: Path):
+    patch_path = GLM5_ASSETS / "chat_template.patch.json"
+    assert patch_path.is_file()
+    patch = json.loads(patch_path.read_text())
+    assert patch["source"]["repository"] == "AxionML/GLM-5.3-NVFP4"
+    assert patch["source"]["revision"] == "db7d7d4f8803dc8599d4e97574bb43f8a7f8a333"
+    assert len(patch["insertions"]) == 6
+
+    # Unrecognized template bytes must fail loudly instead of regex-patching.
+    (tmp_path / "chat_template.jinja").write_text("{% for m in messages %}{{ m.content }}{% endfor %}")
+    with pytest.raises(ValueError):
+        chat_template_asset(tmp_path)
+
+
+def test_sm103_dflash2_gqa_reference_and_bounds():
+    torch.manual_seed(0)
+    window, num_heads, kv_heads, head_dim = 16, 8, 2, 16
+    lengths = torch.tensor([3, 0], dtype=torch.int32)
+    q_start = torch.tensor([0, 3], dtype=torch.int32)
+    starts = torch.tensor([20, 4], dtype=torch.int32)  # wraps circular window=16 on row 0
+    state_rows = torch.tensor([0, 1], dtype=torch.int32)
+    query = torch.randn((4, num_heads, head_dim), dtype=torch.bfloat16)
+    key = torch.randn((4, kv_heads, head_dim), dtype=torch.bfloat16)
+    value = torch.randn((4, kv_heads, head_dim), dtype=torch.bfloat16)
+    hist_k = torch.randn((2, window, kv_heads, head_dim), dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    hist_v = torch.randn((2, window, kv_heads, head_dim), dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+
+    out = sm103_dflash2_gqa(
+        query, key, value, hist_k, hist_v, starts, state_rows, lengths, q_start, block_size=8
+    )
+    assert out.shape == query.shape
+    assert torch.isfinite(out).all()
+    assert (out[3] == 0).all()
+
+    prealloc = torch.full_like(query, 9.0)
+    out_pre = sm103_dflash2_gqa(
+        query, key, value, hist_k, hist_v, starts, state_rows, lengths, q_start, block_size=8, out=prealloc
+    )
+    assert out_pre is prealloc
+    torch.testing.assert_close(out_pre, out, rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="block_size in \\[1, 16\\]"):
+        sm103_dflash2_gqa(
+            query, key, value, hist_k, hist_v, starts, state_rows, lengths, q_start, block_size=17
+        )
+    with pytest.raises(ValueError, match="lengths\\[0\\]=3 <= block_size=2"):
+        sm103_dflash2_gqa(
+            query, key, value, hist_k, hist_v, starts, state_rows, lengths, q_start, block_size=2
+        )
+    with pytest.raises(ValueError, match="power-of-two"):
+        sm103_dflash2_gqa(
+            torch.randn((4, 6, head_dim), dtype=torch.bfloat16),
+            key,
+            value,
+            hist_k,
+            hist_v,
+            starts,
+            state_rows,
+            lengths,
+            q_start,
+            block_size=8,
+        )
+
+
+def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypatch):
+    sig = inspect.signature(mega_mod.PreparedKuiperMegaMoE.forward)
+    assert "padding" in sig.parameters
+
+    # FakeTensorMode validates padding shape and dtype without requiring CUDA.
+    with FakeTensorMode():
+        x = torch.empty((4, mega_mod.GLM53_HIDDEN), dtype=torch.bfloat16)
+        router_w = torch.empty((mega_mod.GLM53_EXPERTS, mega_mod.GLM53_HIDDEN), dtype=torch.bfloat16)
+        a1 = torch.empty((1,), dtype=torch.float32)
+        g2r0 = torch.empty((mega_mod.GLM53_EXPERTS,), dtype=torch.int32)
+        live = torch.empty((mega_mod.GLM53_EXPERTS,), dtype=torch.int32)
+        pad_ok = torch.empty((4,), dtype=torch.uint8)
+        out = torch.ops.flare.glm53_nvfp4_megamoe(
+            1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, None, None, pad_ok, True, False
+        )
+        assert out.shape == x.shape and out.dtype == torch.bfloat16
+
+        pad_bad_len = torch.empty((3,), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="padding must be 1D"):
+            torch.ops.flare.glm53_nvfp4_megamoe(
+                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, None, None, pad_bad_len, True, False
+            )
+
+        pad_bad_dtype = torch.empty((4,), dtype=torch.int32)
+        with pytest.raises(ValueError, match="padding must be uint8 or bool"):
+            torch.ops.flare.glm53_nvfp4_megamoe(
+                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, None, None, pad_bad_dtype, True, False
+            )
+
+    # resolve_nvcc honors CUDA_HOME without hardcoding /usr/local/cuda/bin/nvcc.
+    fake_nvcc = tmp_path / "bin" / "nvcc"
+    fake_nvcc.parent.mkdir(parents=True)
+    fake_nvcc.write_text("#!/bin/sh\n")
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path))
+    assert mega_mod.resolve_nvcc() == str(fake_nvcc)
+
+    # Glm53MegaRuntime and create_kuiper_mega_runtime require an explicit build_dir (no ~/.cache fallback).
+    with pytest.raises(ValueError, match="explicit build_dir"):
+        mega_mod.Glm53MegaRuntime(torch.device("cpu"), build_dir=None)
+    with pytest.raises(ValueError, match="explicit build_dir"):
+        create_kuiper_mega_runtime(torch.device("cpu"), build_dir=None)
+
+    # discover_deepgemm_includes must never probe HOME fallback paths; explicit env vars come first.
+    fake_home = tmp_path / "fake_home"
+    explicit_dg = fake_home / "src" / "DeepGEMM" / "deep_gemm" / "include"
+    explicit_cl = fake_home / "src" / "DeepGEMM" / "third-party" / "cutlass" / "include"
+    (explicit_dg / "deep_gemm" / "common").mkdir(parents=True)
+    (explicit_dg / "deep_gemm" / "common" / "tma_copy.cuh").write_text("")
+    (explicit_cl / "cute").mkdir(parents=True)
+    (explicit_cl / "cute" / "tensor.hpp").write_text("")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("DEEP_GEMM_INCLUDE", raising=False)
+    monkeypatch.delenv("CUTLASS_INCLUDE", raising=False)
+    discovered = mega_mod.discover_deepgemm_includes()
+    fake_home_resolved = str(fake_home.resolve())
+    assert all(not p.startswith(fake_home_resolved) for p in discovered)
+
+    monkeypatch.setenv("DEEP_GEMM_INCLUDE", str(explicit_dg))
+    monkeypatch.setenv("CUTLASS_INCLUDE", str(explicit_cl))
+    discovered_explicit = mega_mod.discover_deepgemm_includes()
+    assert discovered_explicit[:2] == [str(explicit_dg.resolve()), str(explicit_cl.resolve())]
+
+
+def test_moe_sm103_persistent_false_skips_persistent_allocators(monkeypatch):
+    """Carry-over CPU contract test for moe_sm103.py persistent=False transient allocation."""
+    persistent_calls = {"empty": 0, "zeros": 0}
+
+    def fake_persistent_empty(shape, *, dtype, device):
+        persistent_calls["empty"] += 1
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    def fake_persistent_zeros(shape, *, dtype, device):
+        persistent_calls["zeros"] += 1
+        return torch.zeros(shape, dtype=dtype, device=device)
+
+    monkeypatch.setattr(moe_sm103, "persistent_empty", fake_persistent_empty)
+    monkeypatch.setattr(moe_sm103, "persistent_zeros", fake_persistent_zeros)
+
+    fake_fi_fp4 = SimpleNamespace(block_scale_interleave=lambda part: part.clone())
+    fake_fi_core = SimpleNamespace(
+        _maybe_get_cached_w3_w1_permute_indices=lambda _c, t, _tile, **_kw: torch.arange(t.shape[0] - 1, -1, -1),
+        get_w2_permute_indices_with_cache=lambda _c, t, _tile, **_kw: torch.arange(t.shape[0] - 1, -1, -1),
+    )
+    fake_fi_cute_utils = SimpleNamespace(
+        convert_sf_to_mma_layout=lambda flat, **_kw: flat.clone(),
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer.fp4_quantization", fake_fi_fp4)
+    monkeypatch.setitem(sys.modules, "flashinfer.fused_moe.core", fake_fi_core)
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.utils", fake_fi_cute_utils)
+
+    torch.manual_seed(7)
+    experts, hidden, inter = 2, 128, 128
+    w13_base = torch.randint(0, 255, (experts, 2 * inter, hidden // 2), dtype=torch.uint8)
+    s13_base = torch.randint(1, 120, (experts, 2 * inter, hidden // 16), dtype=torch.uint8)
+    w2_base = torch.randint(0, 255, (experts, hidden, inter // 2), dtype=torch.uint8)
+    s2_base = torch.randint(1, 120, (experts, hidden, inter // 16), dtype=torch.uint8)
+    vecs = (
+        torch.tensor([1.5, 2.0], dtype=torch.float32),
+        torch.tensor([0.5, 0.75], dtype=torch.float32),
+        torch.tensor([0.25, 0.25], dtype=torch.float32),
+        torch.tensor([1.25, 1.75], dtype=torch.float32),
+    )
+
+    trt_transient = moe_sm103.prepare_trtllm_nvfp4_experts(
+        w13_base.clone(), s13_base.clone(), w2_base.clone(), s2_base.clone(),
+        vecs, swiglu_limit=7.0, persistent=False,
+    )
+    assert persistent_calls == {"empty": 0, "zeros": 0}
+
+    trt_persistent = moe_sm103.prepare_trtllm_nvfp4_experts(
+        w13_base.clone(), s13_base.clone(), w2_base.clone(), s2_base.clone(),
+        vecs, swiglu_limit=7.0, persistent=True,
+    )
+    assert persistent_calls["empty"] > 0 and persistent_calls["zeros"] == 1
+    for field in (
+        "w13", "w13_scale", "w2", "w2_scale", "input_global_scale",
+        "output1_scale", "output1_gate_scale", "output2_scale",
+        "gate_alpha", "gate_beta", "clamp_limit",
+    ):
+        a = getattr(trt_transient, field)
+        b = getattr(trt_persistent, field)
+        torch.testing.assert_close(a.view(torch.uint8) if a.dtype == torch.float8_e4m3fn else a,
+                                   b.view(torch.uint8) if b.dtype == torch.float8_e4m3fn else b, rtol=0, atol=0)
+
+    persistent_calls["empty"] = 0
+    persistent_calls["zeros"] = 0
+    cute_transient = moe_sm103.prepare_cute_w4a16_experts(
+        w13_base.clone(), s13_base.clone(), w2_base.clone(), s2_base.clone(),
+        vecs[0], vecs[1], persistent=False,
+    )
+    assert persistent_calls == {"empty": 0, "zeros": 0}
+
+    cute_persistent = moe_sm103.prepare_cute_w4a16_experts(
+        w13_base.clone(), s13_base.clone(), w2_base.clone(), s2_base.clone(),
+        vecs[0], vecs[1], persistent=True,
+    )
+    assert persistent_calls["empty"] > 0
+    for field in ("w13", "w13_scale", "w13_alpha", "w2", "w2_scale", "w2_alpha"):
+        torch.testing.assert_close(getattr(cute_transient, field), getattr(cute_persistent, field), rtol=0, atol=0)
+
+
+def test_glm5_config_validates_rope_and_fixed_megamoe_geometry(tmp_path: Path):
+    base_cfg = {
+        "model_type": "glm_moe_dsa",
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "vocab_size": 154880,
+        "hidden_size": 6144,
+        "intermediate_size": 12288,
+        "moe_intermediate_size": 2048,
+        "n_routed_experts": 256,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 78,
+        "num_attention_heads": 64,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 256,
+    }
+    valid = Glm5Config.from_dict(base_cfg)
+    assert (valid.hidden_size, valid.moe_intermediate_size, valid.n_routed_experts, valid.num_experts_per_tok) == (
+        6144, 2048, 256, 8
+    )
+
+    for bad_key, bad_val in (
+        ("hidden_size", 4096),
+        ("moe_intermediate_size", 1536),
+        ("n_routed_experts", 128),
+        ("num_experts_per_tok", 4),
+    ):
+        bad_cfg = dict(base_cfg, **{bad_key: bad_val})
+        with pytest.raises(ValueError, match="GlmMoeDsa SM103 Parallax geometry"):
+            Glm5Config.from_dict(bad_cfg)
+
+    yarn_cfg = dict(base_cfg, rope_parameters={"rope_type": "yarn", "factor": 4.0, "mscale_all_dim": 1.0})
+    (tmp_path / "config.json").write_text(json.dumps(yarn_cfg))
+    with pytest.raises(ValueError, match="unsupported GlmMoeDsa rope_type"):
+        Glm5Config.load(tmp_path)
+
+
+def test_pyproject_packages_kuiper_megamoe_and_glm5_assets():
+    repo_root = Path(__file__).resolve().parents[2]
+    data = tomllib.loads((repo_root / "pyproject.toml").read_text())
+    pkg_data = data["tool"]["setuptools"]["package-data"]
+    assert set(pkg_data["hyperflare_recipes.components.kuiper_megamoe"]) >= {"*.cu", "*.cuh", "LICENSE.DeepGEMM"}
+    assert "assets/*" in pkg_data["hyperflare_recipes.recipes.glm5"]
+    assert "hyperflare_recipes/components/kuiper_megamoe/LICENSE.DeepGEMM" in data["project"]["license-files"]
+    assert (repo_root / "docs" / "models" / "glm5.md").is_file()
+    assert "glm-5.3-nvfp4" in (repo_root / "docs" / "model-preparation.md").read_text()
+    assert "test_glm5_parallax_cuda.py" in (repo_root / "docs" / "TODO.txt").read_text()
+
+
+def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
+    """Regression test for Round 4 Blocker #1 (predict_ring layer_idx shift) & Should-Fix #2 (single mask)."""
+    from hyperflare_recipes.components.three_tier_moe import (
+        GraceTier3Experts,
+        KuiperDynamicTier,
+        PreparedThreeTierMoE,
+    )
+    from hyperflare_recipes.recipes.glm5 import decoder as glm5_decoder
+    from hyperflare_recipes.recipes.glm5 import mtp as glm5_mtp
+    from hyperflare_recipes.recipes.glm5.weights import ThreeTierMoEWeights
+
+    class _NoopFunctional:
+        def __init__(self, *a, **kw):
+            pass
+
+        def functional(self, **kw):
+            return self
+
+        def prepare(self):
+            pass
+
+    class _FakeMegaLayer:
+        def __init__(self, **kw):
+            self.layer_idx = kw["layer_idx"]
+            self.moe_step_idx = kw["moe_step_idx"]
+
+    class _FakeMegaMoE:
+        def __init__(self, layer, **kw):
+            self.bound = layer
+            self.calls: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+
+        def forward(self, x, router_w, correction_bias, a1_gscale, **kw):
+            del router_w, correction_bias, a1_gscale
+            self.calls.append((x.clone(), None if kw.get("shared_out") is None else kw["shared_out"].clone(), kw.get("padding")))
+            return kw["shared_out"] if kw.get("shared_out") is not None else torch.zeros_like(x)
+
+    fake_mega_mod = SimpleNamespace(
+        MegaWeightsView=lambda *a, **kw: SimpleNamespace(),
+        PreparedKuiperMegaLayer=_FakeMegaLayer,
+        PreparedKuiperMegaMoE=_FakeMegaMoE,
+    )
+    monkeypatch.setattr(three_tier_moe, "_import_kuiper_megamoe", lambda: fake_mega_mod)
+    monkeypatch.setattr(three_tier_moe, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(glm5_decoder, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(glm5_decoder, "PreparedGlm5Attention", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_decoder, "PreparedEmbedding", _NoopFunctional)
+    monkeypatch.setattr(glm5_decoder, "PreparedVocabularyProjection", _NoopFunctional)
+    monkeypatch.setattr(glm5_decoder, "PreparedMLP", _NoopFunctional)
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.mlp.PreparedMLP",
+        lambda *a, **kw: SimpleNamespace(
+            functional=lambda **fkw: (lambda x: x * 2.0),
+        ),
+    )
+    monkeypatch.setattr(glm5_mtp, "PreparedBatch", lambda *a, **kw: SimpleNamespace(validation_input=None, validation_sum=None))
+    monkeypatch.setattr(glm5_mtp, "PreparedAllReduce", _NoopFunctional)
+    monkeypatch.setattr(glm5_mtp, "PreparedGlm5MTP", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_mtp, "bind_scratch", lambda *a, **kw: {})
+    monkeypatch.setattr(glm5_mtp, "PreparedSpeculativeDistributions", SimpleNamespace(scratch_layout=lambda *a, **kw: {}))
+    monkeypatch.setattr(glm5_mtp, "PreparedStochasticVerification", SimpleNamespace(scratch_layout=lambda *a, **kw: {}))
+    monkeypatch.setattr(glm5_mtp, "PreparedDraftDistribution", SimpleNamespace(scratch_layout=lambda *a, **kw: {}))
+
+    cfg = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "num_hidden_layers": 6,
+            "first_k_dense_replace": 3,
+            "num_nextn_predict_layers": 1,
+        }
+    )
+
+    def _make_trt_stub() -> moe_sm103.TrtllmNvfp4Experts:
+        t = torch.zeros((1,), dtype=torch.float32)
+        return moe_sm103.TrtllmNvfp4Experts(
+            w13=torch.zeros((1, 2, 2), dtype=torch.uint8),
+            w13_scale=torch.zeros((1, 2, 2), dtype=torch.uint8),
+            w2=torch.zeros((1, 2, 2), dtype=torch.uint8),
+            w2_scale=torch.zeros((1, 2, 2), dtype=torch.uint8),
+            input_global_scale=t,
+            output1_scale=t,
+            output1_gate_scale=t,
+            output2_scale=t,
+            gate_alpha=t,
+            gate_beta=None,
+            clamp_limit=t,
+        )
+
+    res_dict = {"input_layernorm.weight": None, "post_attention_layernorm.weight": None}
+    layers = []
+    for i in range(6):
+        if i < 3:
+            layers.append(SimpleNamespace(attention=None, mlp=SimpleNamespace(gate_up=None, down=None), residual=res_dict))
+        else:
+            mover_idx = i - 3
+            trt = _make_trt_stub()
+            dyn = KuiperDynamicTier(
+                global_to_r0_map=torch.arange(256, dtype=torch.int32),
+                live_slot_map=torch.arange(256, dtype=torch.int32),
+                slot_owner=torch.arange(135, dtype=torch.int32),
+                layer_epoch=torch.zeros((2,), dtype=torch.int32),
+                host_scalars=torch.zeros((256, 3), dtype=torch.float32),
+                host_planes=(torch.zeros((1,), dtype=torch.uint8),) * 4,
+                plane_row_bytes=(1, 1, 1, 1),
+                num_r0_experts=256,
+                num_hbm_slots=135,
+                num_host_experts=256,
+                max_cold=122,
+                mover_layer_idx=mover_idx,
+                queue_header=torch.zeros((QUEUE_HEADER_BYTES,), dtype=torch.uint8),
+            )
+            moe_w = ThreeTierMoEWeights(
+                router=torch.zeros((256, 6144), dtype=torch.bfloat16),
+                correction_bias=torch.zeros((256,), dtype=torch.float32),
+                shared=SimpleNamespace(),
+                tier1_hbm=trt,
+                tier3_grace=GraceTier3Experts(
+                    cute=None,
+                    trtllm_input_global_scale=trt.input_global_scale,
+                    trtllm_output1_scale=trt.output1_scale,
+                    trtllm_output1_gate_scale=trt.output1_gate_scale,
+                    trtllm_output2_scale=trt.output2_scale,
+                    trtllm_gate_alpha=trt.gate_alpha,
+                    trtllm=trt,
+                    grace_preformatted_trtllm=True,
+                ),
+                tier_maps=(torch.zeros((256,), dtype=torch.int32), torch.zeros((256,), dtype=torch.int32), torch.zeros((256,), dtype=torch.int32)),
+                shared_intermediate_size=2048,
+                placement=SimpleNamespace(),
+                dynamic_tier=dyn,
+            )
+            layers.append(SimpleNamespace(attention=None, mlp=moe_w, residual=res_dict))
+
+    monkeypatch.setattr(glm5_decoder, "MLPWeights", SimpleNamespace)
+    monkeypatch.setattr(
+        glm5_mtp,
+        "Metadata",
+        SimpleNamespace(
+            allocate=lambda tokens, batch, blocks, device, samples=1: SimpleNamespace(
+                token_ids=torch.zeros((tokens,), dtype=torch.int64, device=device),
+                sample_indices=torch.zeros((samples,), dtype=torch.int64, device=device),
+                live_counts=torch.ones((1,), dtype=torch.int32, device=device),
+                token_page_table=torch.zeros((tokens, blocks), dtype=torch.int32, device=device),
+            )
+        ),
+    )
+
+    weights = SimpleNamespace(
+        config=cfg,
+        shard=SimpleNamespace(rank=0, world_size=1),
+        layers=tuple(layers),
+        embedding=torch.zeros((16, 6144), dtype=torch.bfloat16),
+        norm=torch.ones((6144,), dtype=torch.bfloat16),
+        head=torch.zeros((16, 6144), dtype=torch.bfloat16),
+        draft=None,
+    )
+    pool = SimpleNamespace(
+        backing=torch.zeros((1,), dtype=torch.uint8),
+        mtp=True,
+        index_share_for_mtp_iteration=True,
+    )
+    owner = SimpleNamespace(
+        weights=weights,
+        pool=pool,
+        requests=SimpleNamespace(vocab_size=16, capacity=2),
+        inputs=SimpleNamespace(page_tables=torch.zeros((2, 4), dtype=torch.int32)),
+        inv_freq=torch.ones((32,), dtype=torch.float32),
+        parallax_stager=None,
+        mega_runtime=SimpleNamespace(),
+        mega_lane_clusters=4,
+        mega_steal=False,
+        body_arena=None,
+        trtllm_runner_cache={},
+        session=SimpleNamespace(),
+        workspace=None,
+        examples=None,
+    )
+
+    for width in (3, 4):
+        sround = glm5_mtp.PreparedSpeculativeRound(owner, batch=1, width=width, name=f"spec_{width}")
+        for moe_i, layer in enumerate(sround.decoder.layers[3:]):
+            assert layer.mlp.mega_layer is not None
+            assert layer.mlp.mega_layer.moe_step_idx == moe_i
+            assert layer.mlp.mega_layer.moe_step_idx == layer.mlp.dynamic_tier.mover_layer_idx
+
+        # Mode 1 single-masking: x_in is passed unmasked, shared_out is masked once on ~valid_mask.
+        moe0 = sround.decoder.layers[3].mlp
+        x = torch.tensor([[1.0, -2.0], [3.0, -4.0], [5.0, 6.0]], dtype=torch.bfloat16)
+        valid_mask = torch.tensor([True, False, True], dtype=torch.bool)
+        out = moe0(x, valid_mask=valid_mask)
+        x_seen, sh_seen, pad_seen = moe0.mega_moe.calls[-1]
+        torch.testing.assert_close(x_seen, x, rtol=0, atol=0)
+        assert pad_seen is not None and pad_seen.dtype == torch.uint8
+        assert pad_seen.tolist() == [0, 1, 0]
+        assert sh_seen is not None
+        assert (sh_seen[1] == 0).all()
+        torch.testing.assert_close(sh_seen[0], x[0] * 2.0, rtol=0, atol=0)
+        torch.testing.assert_close(sh_seen[2], x[2] * 2.0, rtol=0, atol=0)
+        assert (out[1] == 0).all()
+
+    # Negative mover_layer_idx must fail loudly in Mode 1 MegaMoE.
+    bad_dyn = KuiperDynamicTier(
+        global_to_r0_map=torch.arange(256, dtype=torch.int32),
+        live_slot_map=torch.arange(256, dtype=torch.int32),
+        slot_owner=torch.arange(135, dtype=torch.int32),
+        layer_epoch=torch.zeros((2,), dtype=torch.int32),
+        host_scalars=torch.zeros((256, 3), dtype=torch.float32),
+        host_planes=(torch.zeros((1,), dtype=torch.uint8),) * 4,
+        plane_row_bytes=(1, 1, 1, 1),
+        num_r0_experts=256,
+        num_hbm_slots=135,
+        num_host_experts=256,
+        max_cold=122,
+        mover_layer_idx=-1,
+        queue_header=torch.zeros((QUEUE_HEADER_BYTES,), dtype=torch.uint8),
+    )
+    bad_moe_w = ThreeTierMoEWeights(
+        router=layers[3].mlp.router,
+        correction_bias=layers[3].mlp.correction_bias,
+        shared=layers[3].mlp.shared,
+        tier1_hbm=layers[3].mlp.tier1_hbm,
+        tier3_grace=layers[3].mlp.tier3_grace,
+        tier_maps=layers[3].mlp.tier_maps,
+        shared_intermediate_size=2048,
+        placement=SimpleNamespace(),
+        dynamic_tier=bad_dyn,
+    )
+    with pytest.raises(ValueError, match="mover_layer_idx >= 0"):
+        PreparedThreeTierMoE(
+            layer_idx=3,
+            moe_step_idx=0,
+            source=torch.zeros((4, 6144), dtype=torch.bfloat16),
+            weights=bad_moe_w,
+            mega_runtime=SimpleNamespace(),
+            session=SimpleNamespace(),
+            name="bad_mega",
+            workspace=None,
+        )
+
+
+def test_glm5_debug_serve_virtual_storage_materialize_cache(tmp_path: Path, monkeypatch):
+    """Regression test for Round 4 Blocker #2 (core_storage is None VirtualStorage grow) & Subtract #4."""
+    from hyperflare_recipes.recipes.glm5 import attention as glm5_attention
+    from hyperflare_recipes.recipes.glm5 import bootstrap as glm5_bootstrap
+    from hyperflare_recipes.recipes.glm5 import decoder as glm5_decoder
+    from hyperflare_recipes.recipes.glm5 import mtp as glm5_mtp
+    from hyperflare_recipes.recipes.glm5.pool import ContinuationPool
+    import ignition.preparation.host_memory as host_memory_mod
+    import ignition.preparation.virtual_storage as virtual_storage_mod
+
+    # Dead rebind_pages() methods are removed now that VirtualStorage keeps virtual addresses fixed.
+    for cls in (
+        glm5_attention.PreparedGlm5Attention,
+        glm5_decoder.PreparedGlm5Layer,
+        glm5_decoder.PreparedGlm5Decoder,
+        glm5_mtp.PreparedGlm5MTP,
+        glm5_mtp.PreparedSpeculativePrefill,
+        glm5_mtp.PreparedSpeculativeRound,
+    ):
+        assert not hasattr(cls, "rebind_pages"), f"{cls.__name__} should not expose dead rebind_pages()"
+
+    class _FakeVirtualStorage:
+        granularity = 4096
+
+        def __init__(self, device):
+            self.device = device
+            self.dynamic_regions: list[SimpleNamespace] = []
+            self.backed: dict[str, int] = {}
+            self.grow_calls: list[tuple[str, int]] = []
+            self.nbytes = 0
+            self.closed = False
+
+        def device_allocate(self, name, shape, dtype, *, group, maximum, units):
+            t = torch.zeros(shape, dtype=dtype, device="cpu")
+            unit_bytes = int(t[0].numel() * t.element_size())
+            self.dynamic_regions.append(SimpleNamespace(name=name, group=group, maximum=maximum, unit_bytes=unit_bytes))
+            self.backed[group] = int(units)
+            self.nbytes += int(units) * unit_bytes
+            return t
+
+        def grow(self, group, units):
+            self.grow_calls.append((group, int(units)))
+            for reg in self.dynamic_regions:
+                if reg.group == group and int(units) > reg.maximum:
+                    raise MemoryError("exceeded virtual reservation")
+            self.backed[group] = int(units)
+
+        def close(self):
+            self.closed = True
+
+    created_virtual: list[_FakeVirtualStorage] = []
+
+    def _make_vs(device):
+        vs = _FakeVirtualStorage(device)
+        created_virtual.append(vs)
+        return vs
+
+    cfg = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "num_hidden_layers": 4,
+            "first_k_dense_replace": 3,
+            "num_nextn_predict_layers": 0,
+        }
+    )
+    placement_json = json.dumps({
+        "default": {"counts": [256, 0, 0]},
+        "dynamic_mover": {"enabled": False},
+    })
+    prep_cfg = glm5_bootstrap.PreparationConfig(
+        parameters=Glm5Parameters(
+            max_concurrency=1,
+            prefill_chunk=64,
+            speculation=None,
+            tier_placement_json=placement_json,
+        ),
+        devices=(0,),
+        context=256,
+        pages=None,
+        chat_template={"text": "", "sha256": "0" * 64},
+    )
+
+    class _FakeSession:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def register_scratch(self, _arena):
+            pass
+
+        def register_benchmark_resource(self, *a, **kw):
+            pass
+
+        def tune(self, **kw):
+            return {}
+
+        def freeze(self):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeArena:
+        nbytes = 0
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def release_preparation(self):
+            pass
+
+    def _cpu_alloc(cls):
+        orig = cls.allocate
+
+        def _alloc(*a, **kw):
+            args = [torch.device("cpu") if isinstance(x, torch.device) else x for x in a]
+            if "device" in kw:
+                kw = dict(kw, device=torch.device("cpu"))
+            return orig(*args, **kw)
+
+        return SimpleNamespace(allocate=_alloc)
+
+    (tmp_path / "tokenizer.json").write_text("{}")
+
+    orig_zeros = torch.zeros
+    orig_pool_alloc = ContinuationPool.allocate
+    captured_pool: list[ContinuationPool] = []
+
+    def _cpu_pool_alloc(cls, *a, **kw):
+        args = list(a)
+        args[3] = torch.device("cpu")
+        p = orig_pool_alloc(*args, **kw)
+        captured_pool.append(p)
+        return p
+
+    def _fake_capture(forwards, signatures, **kw):
+        materialize = kw.get("materialize")
+        if materialize is not None:
+            materialize()
+        return {k: SimpleNamespace(reset=lambda: None) for k in forwards}, {}
+
+    monkeypatch.setattr(virtual_storage_mod, "VirtualStorage", _make_vs)
+    monkeypatch.setattr(host_memory_mod, "device_memory_info", lambda _d: (8 << 30, 32 << 30))
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "mem_get_info", lambda _d: (8 << 30, 32 << 30))
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "memory_allocated", lambda _d=None: 0)
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "memory_reserved", lambda _d=None: 0)
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "Stream", lambda **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "graph_pool_handle", lambda: 0)
+    monkeypatch.setattr(
+        glm5_bootstrap.torch,
+        "zeros",
+        lambda *a, **kw: orig_zeros(*a, dtype=kw.get("dtype", torch.float32)),
+    )
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(metadata_path=tmp_path, shards=()),
+    )
+    monkeypatch.setattr(Glm5Config, "load", classmethod(lambda cls, _p: cfg))
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "load_rank0_weights",
+        lambda *a, **kw: SimpleNamespace(
+            layers=(), mtp=None, draft=None, head=orig_zeros((1, 1)), allocated_bytes=0
+        ),
+    )
+    monkeypatch.setattr(ContinuationPool, "allocate", classmethod(_cpu_pool_alloc))
+    monkeypatch.setattr(glm5_bootstrap, "DeviceRequestState", _cpu_alloc(glm5_bootstrap.DeviceRequestState))
+    monkeypatch.setattr(glm5_bootstrap, "BatchInputs", _cpu_alloc(glm5_bootstrap.BatchInputs))
+    monkeypatch.setattr(glm5_bootstrap, "AdmissionBuffers", _cpu_alloc(glm5_bootstrap.AdmissionBuffers))
+    monkeypatch.setattr(glm5_bootstrap, "StateCommands", _cpu_alloc(glm5_bootstrap.StateCommands))
+    monkeypatch.setattr(glm5_bootstrap, "CompletionOutputs", _cpu_alloc(glm5_bootstrap.CompletionOutputs))
+    monkeypatch.setattr(glm5_bootstrap, "Metadata", _cpu_alloc(glm5_bootstrap.Metadata))
+    monkeypatch.setattr(glm5_bootstrap, "PreparedBatch", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "build_rotary_inv_freq", lambda _c, _d: torch.ones((32,), dtype=torch.float32))
+    monkeypatch.setattr(glm5_bootstrap, "RecordedPreparationSession", _FakeSession)
+    monkeypatch.setattr(glm5_bootstrap, "ScratchArena", _FakeArena)
+    monkeypatch.setattr(glm5_bootstrap, "Glm5Scratch", SimpleNamespace(allocate=lambda *a, **kw: SimpleNamespace(rows=lambda *x: None)))
+    monkeypatch.setattr(glm5_bootstrap, "PreparedGlm5Decoder", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PreparedGeneration", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PreparedScoredPrefill", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PreparedResume", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PreparedMaintenance", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(glm5_bootstrap, "PromptScoring", SimpleNamespace(allocate=lambda *a, **kw: None))
+    monkeypatch.setattr(glm5_bootstrap, "capture_forwards", _fake_capture)
+    monkeypatch.setattr(glm5_bootstrap, "prepare_frontend", lambda *a, **kw: {})
+    monkeypatch.setattr(glm5_bootstrap, "prepare_contract", lambda *a, **kw: {})
+    monkeypatch.setattr(glm5_bootstrap, "declare_weights", lambda *a, **kw: {})
+    monkeypatch.setattr(glm5_bootstrap, "release_unused", lambda: None)
+
+    prepared = glm5_bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, progress=None, core_storage=None)
+    assert len(created_virtual) == 1
+    vs = created_virtual[0]
+    pool = captured_pool[0]
+    grown_pages = int(pool.memory_capacity[1].item())
+    assert grown_pages > prep_cfg.preparation_pages
+    assert vs.grow_calls == [("KV_PAGES", grown_pages)]
+    assert vs.backed["KV_PAGES"] == grown_pages
+    for name, tensor in pool.pages.items():
+        assert tensor.shape[0] >= grown_pages, f"{name} virtual extent {tensor.shape[0]} < {grown_pages}"
+    assert vs in prepared.resources
+    assert not vs.closed
+    prepared.close()
+    assert vs.closed
+
+
+def test_trtllm_tier_runner_dedup_and_no_metadata_mutation():
+    """Regression test for Round 4 Should-Fix #1 & Subtract #1: shared runner and immutable metadata_buffers[3]."""
+    assert three_tier_moe.PreparedTrtllmTierRunner is csf_moe.PreparedTrtllmTierRunner
+
+    runner = csf_moe.PreparedTrtllmTierRunner.__new__(csf_moe.PreparedTrtllmTierRunner)
+    runner._use_da = True
+    runner.num_global_experts = 9
+    runner.num_local_experts = 8
+    runner.sentinel_id = 8
+    runner.top_k = 2
+    runner.intermediate_size = 128
+    runner.routing_mode = 0
+    runner.routing_method = 0
+    runner.activation = 0
+    runner.tactic = [16, 0]
+    runner._extra_moe_args = ()
+
+    m_orig = [torch.zeros((4,), dtype=torch.int32) for _ in range(5)]
+    orig_slot3 = m_orig[3]
+    runner.metadata_buffers = list(m_orig)
+    runner.body_buffers = [torch.zeros((8,), dtype=torch.uint8)]
+    runner._owns_body_buffers = False
+
+    seen_meta: list[tuple[list, bool]] = []
+
+    def _fake_populate(_ids, _ng, _tk, _off, _nl, _tiles, metadata, _rm, _w):
+        seen_meta.append((metadata, metadata is runner.metadata_buffers))
+
+    def _fake_moe(*args):
+        metadata = args[38]
+        seen_meta.append((metadata, metadata is runner.metadata_buffers))
+
+    runner.populate = _fake_populate
+    runner.moe = _fake_moe
+
+    ephemeral_w = torch.ones((4, 2), dtype=torch.float32)
+    dummy = torch.zeros((4, 2), dtype=torch.uint8)
+    out = torch.zeros((4, 16), dtype=torch.bfloat16)
+    ranges_before = runner.export_zero_ranges()
+    runner.run(dummy, dummy, dummy, ephemeral_w, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, out)
+    ranges_after = runner.export_zero_ranges()
+
+    assert runner.metadata_buffers[3] is orig_slot3
+    assert ranges_before == ranges_after
+    assert len(seen_meta) == 2
+    for meta_arg, is_same_list in seen_meta:
+        assert not is_same_list
+        assert meta_arg[3] is ephemeral_w
+
+    # Verify handle registration & caching helper reuse one runner per (role, tokens, local_experts).
+    cache: dict[tuple, csf_moe.PreparedTrtllmTierRunner] = {("hbm", 4, 8): runner}
+    got = three_tier_moe.get_or_create_trtllm_runner(
+        cache,
+        role="hbm",
+        num_tokens=4,
+        num_local_experts=8,
+        hidden_size=6144,
+        intermediate_size=2048,
+        top_k=8,
+        device=torch.device("cpu"),
+    )
+    assert got is runner
+    h1 = three_tier_moe.register_trtllm_runner(runner)
+    h2 = three_tier_moe.register_trtllm_runner(runner)
+    assert h1 == h2 and three_tier_moe._TRTLLM_RUNNERS[h1] is runner
+
+
+def test_glm5_parameters_rejects_zero_hbm_and_no_b12x_env():
+    """Regression test for Round 4 Should-Fix #3 (counts: [0, 0, 256]) and Nit #4 (b12x_environment)."""
+    from hyperflare_recipes.recipes.glm5.recipe import RECIPE
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    bad = Glm5Parameters(tier_placement_json=json.dumps({"default": {"counts": [0, 0, 256]}}))
+    with pytest.raises(UsageError, match="at least 1 Tier-1 HBM expert"):
+        bad.validate(ParameterContext(world_size=1))
+
+    assert dict(RECIPE.b12x_environment) == {}
