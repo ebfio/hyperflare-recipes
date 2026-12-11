@@ -29,7 +29,7 @@ from hyperflare_recipes.components.three_tier_moe import (
     get_or_create_trtllm_runner,
 )
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
-from ignition.components.sampling import PreparedSampling
+from ignition.components.sampling import PreparedSampling, RUNNING
 from ignition.components.state import gather_rows, save_hidden, scatter_rows
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.scratch import bind_scratch
@@ -635,7 +635,12 @@ class PreparedSpeculativeRound:
             token_limits=o.inputs.query_lengths[:b],
             workspace=self.sampling_scratch["target"],
         )
-        draft_logits_ex = torch.empty((b, 1, o.requests.vocab_size), dtype=torch.float32, device=device)
+        draft_logit_dtype = (
+            self.draft_steps[0].logit_dtype
+            if self.draft_steps
+            else (torch.float32 if isinstance(o.weights.head, torch.Tensor) else torch.bfloat16)
+        )
+        draft_logits_ex = torch.empty((b, 1, o.requests.vocab_size), dtype=draft_logit_dtype, device=device)
         proposals = tuple(
             PreparedDraftDistribution(
                 draft_logits_ex,
@@ -708,13 +713,24 @@ class PreparedSpeculativeRound:
         limits = o.inputs.query_lengths[:b]
         validation, present = self.validator.validate()
 
-        # Also validate draft_page_tables bounds for active slots!
+        # Validate draft_page_tables bounds only for submitted, resident RUNNING rows.
+        row_ids = torch.arange(b, device=device)
+        submitted = row_ids < o.inputs.live_rows
+        resident = (
+            submitted
+            & (slots >= 0)
+            & (slots < o.requests.capacity)
+            & (o.inputs.row_generations[:b] == o.requests.generation[safe])
+            & (o.requests.status[safe] == RUNNING)
+        )
         before_raw = o.requests.consumed_tokens[safe]
-        draft_end = (before_raw - 1).clamp_min(0) + limits
+        draft_end = (before_raw - 1).clamp_min(0) + limits.clamp_min(0)
         draft_pages_raw = o.draft_tables[safe]
         block_ids = torch.arange(self.blocks, device=device)
         req_draft_blocks = block_ids < (draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS
-        bad_draft = (req_draft_blocks & ((draft_pages_raw < 0) | (draft_pages_raw >= o.pool.memory_capacity[1]))).any(1)
+        bad_draft = resident & (
+            req_draft_blocks & ((draft_pages_raw < 0) | (draft_pages_raw >= o.pool.memory_capacity[1]))
+        ).any(1)
         slot_ids = torch.arange(o.requests.capacity, device=device)
         bad_draft_slots = ((slot_ids[:, None] == slots[None, :]) & bad_draft[None, :]).any(1)
         validation[0, : o.requests.capacity].add_(bad_draft_slots.to(validation.dtype))
