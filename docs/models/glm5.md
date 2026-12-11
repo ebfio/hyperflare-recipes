@@ -85,12 +85,19 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
 - **CPU contract tests:** `pytest tests/recipes/test_glm5_parallax_cpu.py`
 - **SM103 CUDA parity tests:** `pytest tests/recipes/test_glm5_parallax_cuda.py`
 - **Qualification:** Single-GPU TP1 NVIDIA DGX Station GB300 (`SM103`) is
-  qualified across Layer-2 CUDA numerical parity
-  (`tests/recipes/test_glm5_parallax_cuda.py`) and Layer-3 `ignition export` +
-  native `flare run` for default legacy L=78 MTP (`134 HBM / 122 Grace`,
-  `--max-concurrency 16`), `--no-mega-moe` fallback (`--max-concurrency 15`
-  ceiling at default `134 HBM / 122 Grace` placement), and SM103-native DFlash2
-  (`130 HBM / 126 Grace`, `--max-concurrency 16`). A dedicated `qualify/`
-  checkpoint reference parity harness and live serving qualification for
-  optional flag combinations (`--no-mtp-index-share`, `--online-mxfp8`,
-  `--prompt-logprobs`) remain tracked in [docs/TODO.txt](../TODO.txt).
+  verified across Layer-2 CUDA numerical parity
+  (`tests/recipes/test_glm5_parallax_cuda.py`, 9/9) and Layer-3 `ignition export`
+  + native `flare run`:
+  - SM103-native DFlash2 (`130 HBM / 126 Grace`, `--max-concurrency 16`,
+    `--speculative-graph-budget 64`, including a `7,030`-token chunked-prefill
+    prompt) is verified end-to-end on GB300 under strict `allow_pinned=False`
+    transient scoping.
+  - Default legacy L=78 MTP (`134 HBM / 122 Grace`, `--max-concurrency 16`) and
+    `--no-mega-moe` fallback (`--max-concurrency 15` ceiling at default
+    `134 HBM / 122 Grace` placement) were verified end-to-end on GB300 at
+    revision `df721b40` prior to strict transient scoping and remain to be
+    re-verified under strict `allow_pinned=False` scoping.
+  - A dedicated `qualify/` checkpoint reference parity harness and live serving
+    qualification for optional flag combinations (`--no-mtp-index-share`,
+    `--online-mxfp8`, `--prompt-logprobs`) remain tracked in
+    [docs/TODO.txt](../TODO.txt).

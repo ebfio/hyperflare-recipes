@@ -2274,3 +2274,258 @@ def test_glm5_cli_speculative_graph_budget_dflash2_and_rejections(tmp_path: Path
     ):
         with pytest.raises(UsageError, match=match):
             _run_cli("glm-5.3-nvfp4", *extra_flags)
+
+
+def test_glm5_speculative_round_draft_logits_dtype_matches_head(monkeypatch):
+    """PreparedSpeculativeRound.prepare() matches draft_logits_ex dtype to lm_head / draft_steps[0].logit_dtype."""
+    from hyperflare_recipes.recipes.glm5 import mtp as glm5_mtp
+
+    class _StubOp:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+            self.probabilities = torch.zeros((2, 3, 16), dtype=torch.float32)
+            self.valid = torch.zeros((2, 3), dtype=torch.bool)
+            self.output = torch.zeros((2,), dtype=torch.int64)
+
+        def prepare(self):
+            return None
+
+        def functional(self, session=None):
+            del session
+            return self
+
+    seen_draft_dtypes: list[torch.dtype] = []
+
+    class _SpyDraftDistribution(_StubOp):
+        def __init__(self, logits, *args, **kwargs):
+            seen_draft_dtypes.append(logits.dtype)
+            super().__init__(logits, *args, **kwargs)
+
+    monkeypatch.setattr(glm5_mtp, "PreparedSpeculativeDistributions", _StubOp)
+    monkeypatch.setattr(glm5_mtp, "PreparedDraftDistribution", _SpyDraftDistribution)
+    monkeypatch.setattr(glm5_mtp, "PreparedStochasticVerification", _StubOp)
+    monkeypatch.setattr(glm5_mtp, "PreparedSpeculativeCommit", _StubOp)
+
+    for head, expected_dtype in (
+        (torch.zeros((16, 8), dtype=torch.bfloat16), torch.float32),
+        (SimpleNamespace(quantized="mxfp8"), torch.bfloat16),
+    ):
+        seen_draft_dtypes.clear()
+        sround = object.__new__(glm5_mtp.PreparedSpeculativeRound)
+        sround.operations = None
+        sround.batch = 2
+        sround.width = 3
+        sround.owner = SimpleNamespace(
+            weights=SimpleNamespace(head=head),
+            pool=SimpleNamespace(backing=torch.zeros((1,), dtype=torch.uint8)),
+            requests=SimpleNamespace(vocab_size=16, capacity=4),
+            inputs=SimpleNamespace(
+                row_slot_ids=torch.zeros((4,), dtype=torch.int32),
+                row_generations=torch.zeros((4,), dtype=torch.int64),
+                live_rows=torch.tensor([1], dtype=torch.int32),
+                query_lengths=torch.ones((4,), dtype=torch.int32),
+            ),
+            rng=SimpleNamespace(),
+            completion=SimpleNamespace(),
+            frame=SimpleNamespace(),
+            sequence=SimpleNamespace(),
+            session=SimpleNamespace(),
+        )
+        sround.decoder = SimpleNamespace(
+            scratch=SimpleNamespace(logits=torch.zeros((2 * 3, 16), dtype=expected_dtype)),
+            release_outputs=lambda: None,
+        )
+        sround.draft_steps = (
+            SimpleNamespace(logit_dtype=expected_dtype),
+            SimpleNamespace(logit_dtype=expected_dtype),
+        )
+        sround.sampling_scratch = {
+            "target": {"t": torch.zeros((2, 3, 16), dtype=torch.float32)},
+            "proposal": {"p": torch.zeros((2, 1, 16), dtype=torch.float32)},
+            "verify": {"v": torch.zeros((2,), dtype=torch.int32)},
+        }
+        sround.candidates = torch.zeros((2, 3), dtype=torch.int64)
+        sround.drafts = torch.zeros((2, 2), dtype=torch.int64)
+        sround.probabilities = torch.zeros((2, 2, 16), dtype=torch.float32)
+        sround.valid = torch.zeros((2, 2), dtype=torch.bool)
+        sround.seed = torch.zeros((2,), dtype=torch.int64)
+        sround.offset = torch.zeros((2,), dtype=torch.int64)
+        sround.sampled = torch.zeros((2,), dtype=torch.int64)
+        sround.validator = SimpleNamespace(functional=lambda: None)
+        sround.target_meta_ex = None
+
+        sround.prepare()
+        assert seen_draft_dtypes == [expected_dtype, expected_dtype]
+
+    # width=1 (empty draft_steps) also resolves cleanly without IndexError.
+    seen_draft_dtypes.clear()
+    sround_w1 = object.__new__(glm5_mtp.PreparedSpeculativeRound)
+    sround_w1.operations = None
+    sround_w1.batch = 2
+    sround_w1.width = 1
+    sround_w1.owner = SimpleNamespace(
+        weights=SimpleNamespace(head=SimpleNamespace(quantized="mxfp8")),
+        pool=SimpleNamespace(backing=torch.zeros((1,), dtype=torch.uint8)),
+        requests=SimpleNamespace(vocab_size=16, capacity=4),
+        inputs=SimpleNamespace(
+            row_slot_ids=torch.zeros((4,), dtype=torch.int32),
+            row_generations=torch.zeros((4,), dtype=torch.int64),
+            live_rows=torch.tensor([1], dtype=torch.int32),
+            query_lengths=torch.ones((4,), dtype=torch.int32),
+        ),
+        rng=SimpleNamespace(),
+        completion=SimpleNamespace(),
+        frame=SimpleNamespace(),
+        sequence=SimpleNamespace(),
+        session=SimpleNamespace(),
+    )
+    sround_w1.decoder = SimpleNamespace(
+        scratch=SimpleNamespace(logits=torch.zeros((2, 16), dtype=torch.bfloat16)),
+        release_outputs=lambda: None,
+    )
+    sround_w1.draft_steps = ()
+    sround_w1.sampling_scratch = {
+        "target": {"t": torch.zeros((2, 1, 16), dtype=torch.float32)},
+        "verify": {"v": torch.zeros((2,), dtype=torch.int32)},
+    }
+    sround_w1.candidates = torch.zeros((2, 1), dtype=torch.int64)
+    sround_w1.drafts = torch.zeros((2, 0), dtype=torch.int64)
+    sround_w1.probabilities = torch.zeros((2, 0, 16), dtype=torch.float32)
+    sround_w1.valid = torch.zeros((2, 0), dtype=torch.bool)
+    sround_w1.seed = torch.zeros((2,), dtype=torch.int64)
+    sround_w1.offset = torch.zeros((2,), dtype=torch.int64)
+    sround_w1.sampled = torch.zeros((2,), dtype=torch.int64)
+    sround_w1.validator = SimpleNamespace(functional=lambda: None)
+    sround_w1.target_meta_ex = None
+    sround_w1.prepare()
+    assert seen_draft_dtypes == []
+
+
+def test_glm5_speculative_round_bad_draft_masks_inactive_rows():
+    """PreparedSpeculativeRound bad_draft only flags submitted, resident RUNNING rows."""
+    from ignition.components.sampling import ERROR, RUNNING
+    from hyperflare_recipes.recipes.glm5 import mtp as glm5_mtp
+
+    class _StopAfterValidation(RuntimeError):
+        pass
+
+    def _run_validation(
+        *,
+        row_slot_ids: list[int],
+        row_generations: list[int],
+        live_rows: int,
+        query_lengths: list[int],
+        consumed_tokens: list[int],
+        req_generations: list[int],
+        req_status: list[int],
+        draft_tables: list[list[int]],
+        page_capacity: int = 8,
+    ) -> list[float]:
+        capacity = len(consumed_tokens)
+        blocks = len(draft_tables[0])
+        captured: list[torch.Tensor] = []
+
+        def _capture_validation(v: torch.Tensor) -> torch.Tensor:
+            captured.append(v.clone())
+            return v
+
+        def _stop_begin(_totals, *, present):
+            del present
+            raise _StopAfterValidation()
+
+        sround = object.__new__(glm5_mtp.PreparedSpeculativeRound)
+        sround.batch = len(row_slot_ids)
+        sround.width = 3
+        sround.blocks = blocks
+        sround.operations = (None, (), None, None)
+        sround.validation = _capture_validation
+        sround.validator = SimpleNamespace(
+            validate=lambda: (
+                torch.zeros((1, max(8, 2 * capacity)), dtype=torch.bfloat16),
+                torch.ones((capacity,), dtype=torch.bool),
+            ),
+            begin=_stop_begin,
+        )
+        sround.owner = SimpleNamespace(
+            weights=SimpleNamespace(config=SimpleNamespace(hidden_size=16)),
+            pool=SimpleNamespace(
+                backing=torch.zeros((1,), dtype=torch.uint8),
+                memory_capacity=torch.tensor([16, page_capacity], dtype=torch.int64),
+            ),
+            requests=SimpleNamespace(
+                capacity=capacity,
+                consumed_tokens=torch.tensor(consumed_tokens, dtype=torch.int64),
+                generation=torch.tensor(req_generations, dtype=torch.int64),
+                status=torch.tensor(req_status, dtype=torch.int32),
+            ),
+            inputs=SimpleNamespace(
+                row_slot_ids=torch.tensor(row_slot_ids, dtype=torch.int32),
+                row_generations=torch.tensor(row_generations, dtype=torch.int64),
+                live_rows=torch.tensor([live_rows], dtype=torch.int32),
+                query_lengths=torch.tensor(query_lengths, dtype=torch.int32),
+            ),
+            draft_tables=torch.tensor(draft_tables, dtype=torch.int32),
+        )
+        with pytest.raises(_StopAfterValidation):
+            sround()
+        assert len(captured) == 1
+        return [float(x) for x in captured[0][0, :capacity].tolist()]
+
+    # 1. Trailing inactive row (>= live_rows) carrying a stale live slot ID and huge query length
+    #    must NOT taint the active slot.
+    flags = _run_validation(
+        row_slot_ids=[0, 0, 1, 2],
+        row_generations=[7, 7, 1, 1],
+        live_rows=1,
+        query_lengths=[3, 128, 3, 3],
+        consumed_tokens=[1, 1, 1, 1],
+        req_generations=[7, 1, 1, 1],
+        req_status=[RUNNING, RUNNING, RUNNING, RUNNING],
+        draft_tables=[
+            [2, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+        ],
+    )
+    assert flags == [0.0, 0.0, 0.0, 0.0]
+
+    # 2. Submitted row with stale generation, non-RUNNING status, or out-of-range slot (-1 / >= cap)
+    #    must NOT flag any slot.
+    flags = _run_validation(
+        row_slot_ids=[0, 0, 1, -1],
+        row_generations=[7, 99, 5, 7],
+        live_rows=4,
+        query_lengths=[3, 128, 3, 128],
+        consumed_tokens=[1, 1, 1, 1],
+        req_generations=[7, 5, 1, 1],
+        req_status=[RUNNING, ERROR, RUNNING, RUNNING],
+        draft_tables=[
+            [2, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+            [-1, -1, -1, -1],
+        ],
+    )
+    assert flags == [0.0, 0.0, 0.0, 0.0]
+
+    # 3. Genuine bad draft page (< 0 or >= page_capacity) on a submitted, resident RUNNING row
+    #    flags only the offending slot while leaving healthy slots untouched.
+    flags = _run_validation(
+        row_slot_ids=[0, 1, 2, 3],
+        row_generations=[7, 5, 3, 1],
+        live_rows=3,
+        query_lengths=[3, 3, 3, 3],
+        consumed_tokens=[1, 1, 1, 1],
+        req_generations=[7, 5, 3, 1],
+        req_status=[RUNNING, RUNNING, RUNNING, RUNNING],
+        draft_tables=[
+            [2, -1, -1, -1],  # healthy
+            [-1, -1, -1, -1],  # invalid negative page on active resident RUNNING row
+            [8, -1, -1, -1],  # invalid out-of-capacity page (== page_capacity=8)
+            [-1, -1, -1, -1],  # inactive trailing row (>= live_rows)
+        ],
+        page_capacity=8,
+    )
+    assert flags == [0.0, 1.0, 1.0, 0.0]

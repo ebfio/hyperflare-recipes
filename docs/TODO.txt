@@ -385,12 +385,14 @@
     snapshot.
 
 [ ] Add a `qualify/` checkpoint reference parity harness for GLM-5 / GLM-5.3
-    single-GPU SM103 Parallax (`glm5`, `glm-5.3-nvfp4`) and qualify optional
-    serving modes beyond default GB300 (`SM103`) legacy L=78 MTP (`134/122`,
-    `C=16`), `--no-mega-moe` (`C=15` ceiling at default `134/122`), and
-    DFlash2 (`130/126`, `C=16`) — specifically `--no-mtp-index-share`,
-    `--online-mxfp8`, and `--prompt-logprobs` live serving runs. Close when
-    the `qualify/` harness and optional flag matrix pass on GB300 and
+    single-GPU SM103 Parallax (`glm5`, `glm-5.3-nvfp4`), re-verify default
+    legacy L=78 MTP (`134/122`, `C=16`) and `--no-mega-moe` (`C=15` ceiling at
+    default `134/122`) under strict `allow_pinned=False` transient scoping
+    (verified on GB300 at revision `df721b40` prior to strict transient scoping;
+    DFlash2 `130/126`, `C=16` including a 7,030-token chunked-prefill prompt is
+    verified under strict `allow_pinned=False`), and qualify optional serving
+    modes (`--no-mtp-index-share`, `--online-mxfp8`, `--prompt-logprobs`).
+    Close when the `qualify/` harness and expanded matrix pass on GB300 and
     docs/models/glm5.md lists the expanded qualification cell.
 
 [ ] Audit and anchor remaining `ExternalStream` dual-stream overlap helpers and
