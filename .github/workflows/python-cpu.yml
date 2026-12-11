@@ -177,7 +177,8 @@ jobs:
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_sm120_shared_components_fixes.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
-            tests/components/test_tiered_moe_canonical_atoms.py
+            tests/components/test_tiered_moe_canonical_atoms.py \
+            tests/recipes/test_glm5_parallax_cpu.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""
