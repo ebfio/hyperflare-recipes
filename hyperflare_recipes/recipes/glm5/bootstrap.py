@@ -39,6 +39,7 @@ from hyperflare_recipes.components.sm103_expert_mover import (
 )
 from hyperflare_recipes.components.three_tier_moe import (
     DEFAULT_TP1_PARALLAX_COUNTS,
+    DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS,
     DEFAULT_TP1_PARALLAX_MOVER,
     DECODE_DIRECT_C2C_MAX_TOKENS,
     PARALLAX_BODY_ARENA_BYTES,
@@ -321,11 +322,14 @@ def prepare_rank(
             if config.is_legacy_mtp
             else model_cfg.target_moe_layers
         )
+        default_counts = (
+            DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS if config.is_dflash2 else DEFAULT_TP1_PARALLAX_COUNTS
+        )
         placement = resolve_tier_placement(
             config.tier_placement_json,
             moe_layer_indices=moe_layers,
             num_experts=model_cfg.n_routed_experts,
-            default_counts=DEFAULT_TP1_PARALLAX_COUNTS,
+            default_counts=default_counts,
             default_dynamic_mover=DEFAULT_TP1_PARALLAX_MOVER,
         )
 

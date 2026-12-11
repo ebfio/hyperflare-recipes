@@ -2014,3 +2014,106 @@ def test_glm5_core_storage_dynamic_va_budget_within_512gib(tmp_path: Path, monke
     expected_layout = continuation_layout(cfg, mtp=False, index_share_for_mtp_iteration=True, draft_config=None)
     assert captured["maximum_pages"] == (160 << 30) // expected_pbytes
     assert captured["maximum_rows"] == (64 << 30) // expected_layout.row_bytes
+
+
+def test_glm5_dflash2_default_placement_fits_single_gb300(tmp_path: Path, monkeypatch):
+    """Regression test: default DFlash2 tier placement (130 HBM / 126 Grace) fits single 256 GiB GB300 at C=16."""
+    from dataclasses import replace
+
+    from ignition import planning
+    from hyperflare_recipes.components.three_tier_moe import DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS
+    from hyperflare_recipes.recipes.glm5 import bootstrap as glm5_bootstrap
+
+    draft_dir = tmp_path / "dflash2-draft"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text("{}")
+
+    base_spec = GLM5_RECIPE.parameters.speculation
+    assert base_spec is not None
+    dflash_params = replace(
+        GLM5_RECIPE.parameters,
+        speculation=replace(
+            base_spec,
+            method="dflash2",
+            packed_verification=True,
+            graph_budget=64,
+            token_capacity=16,
+        ),
+        draft_checkpoint=str(draft_dir),
+    )
+    dflash_params.validate(ParameterContext(world_size=1))
+
+    # Default DFlash2 placement shifts 4 experts/layer to Grace C2C across the 75 target MoE layers.
+    placement = dflash_params._resolved_placement()
+    assert (placement.max_tier1_experts, placement.max_tier2_experts, placement.max_tier3_experts) == (
+        DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS
+    )
+    assert len(placement.layers) == 75
+    assert 78 not in placement.layers
+
+    # Explicit --tier-placement-json still overrides the DFlash2 default counts.
+    override_params = replace(
+        dflash_params,
+        tier_placement_json=json.dumps({"default": {"counts": [128, 0, 128]}}),
+    )
+    override_placement = override_params._resolved_placement()
+    assert (
+        override_placement.max_tier1_experts,
+        override_placement.max_tier2_experts,
+        override_placement.max_tier3_experts,
+    ) == (128, 0, 128)
+
+    # Single GB300 with 249.9 GiB free HBM plans cleanly at default max_concurrency=16.
+    gb300 = planning.Gpu(0, "NVIDIA GB300", "GPU-0000", 256703 << 20, int(249.9 * (1 << 30)), (10, 3))
+    plan = planning.plan(
+        GLM5_RECIPE,
+        GLM5_RECIPE.checkpoints[0],
+        (gb300,),
+        selected=(0,),
+        parameters=dflash_params,
+        reserve_bytes=0,
+    )
+    assert plan.world_size == 1
+    assert plan.concurrency == 16
+    assert plan.minimum_pages == 16 * (8192 // 64)
+
+    # bootstrap.prepare_rank passes the exact same DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS for DFlash2.
+    class _StopAfterPlacement(RuntimeError):
+        pass
+
+    seen_defaults: list[tuple[int, int, int]] = []
+
+    def _spy_resolve(*args, default_counts=None, **kwargs):
+        del args, kwargs
+        seen_defaults.append(default_counts)
+        raise _StopAfterPlacement()
+
+    cfg = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "num_hidden_layers": 78,
+            "first_k_dense_replace": 3,
+            "num_nextn_predict_layers": 1,
+        }
+    )
+    prep_cfg = glm5_bootstrap.PreparationConfig(
+        parameters=dflash_params,
+        devices=(0,),
+        context=4096,
+        draft_snapshot=draft_dir,
+        chat_template={"text": "", "sha256": "0" * 64},
+    )
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(metadata_path=tmp_path, shards=()),
+    )
+    monkeypatch.setattr(Glm5Config, "load", classmethod(lambda cls, _p: cfg))
+    monkeypatch.setattr(glm5_bootstrap, "load_glm5_dflash2_config", lambda *a, **kw: SimpleNamespace(text={}))
+    monkeypatch.setattr(glm5_bootstrap, "resolve_tier_placement", _spy_resolve)
+
+    with pytest.raises(_StopAfterPlacement):
+        glm5_bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, progress=None, core_storage=None)
+    assert seen_defaults == [DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS]

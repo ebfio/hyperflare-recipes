@@ -33,6 +33,9 @@ from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 DEFAULT_TP1_PARALLAX_COUNTS = (134, 0, 122)  # Single-GPU GB300 TP1 Parallax: 134 HBM + 122 Grace C2C
+# DFlash2 adds ~4.58 GiB BF16 draft weights (vs 2.95 GiB L=78 MTP) + 24 MiB/row context rings;
+# shifting 4 routed experts/layer to Grace C2C (~5.85 GiB net HBM relief) fits max_concurrency=16 on 256 GiB GB300.
+DEFAULT_TP1_PARALLAX_DFLASH2_COUNTS = (130, 0, 126)
 DECODE_DIRECT_C2C_MAX_TOKENS = 64
 
 
