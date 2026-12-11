@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass, field, replace
 from functools import partial
 import hashlib
@@ -50,6 +49,7 @@ from hyperflare_recipes.components.three_tier_moe import (
     parallax_prefill_stager_rows,
     resolve_tier_placement,
 )
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.errors import UsageError
 from ignition.components.capacity import (
     batch_capacities,
@@ -400,7 +400,7 @@ def prepare_rank(
     local_shard = TensorParallelShard(0, 1)
 
     host_alloc = None if core_storage is None else core_storage.host_allocate
-    with contextlib.nullcontext() if core_storage is None else core_storage.transient():
+    with transient_storage_context(core_storage):
         weights = load_rank0_weights(
             manifest,
             device,
@@ -483,11 +483,6 @@ def prepare_rank(
                     max_tokens=DECODE_DIRECT_C2C_MAX_TOKENS,
                     build_dir=config.kernel_cache / "kuiper-megamoe",
                 )
-
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        # Model state construction retains live serving buffers while retiring construction temporaries.
-        transient.enter_context(core_storage.transient(allow_pinned=True))
 
     with phase(progress, "Allocate model state"):
         layout = continuation_layout(
@@ -858,13 +853,10 @@ def prepare_rank(
     if speculation is not None and hasattr(speculation, "release_examples"):
         speculation.release_examples()
     del decode_scratch
-    transient.close()
     release_unused()
     torch.cuda.empty_cache()
 
-    with phase(progress, "Prepare and tune kernels") as stage, (
-        contextlib.nullcontext() if core_storage is None else core_storage.transient(allow_pinned=True)
-    ):
+    with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage):
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
     examples.clear()
     arena.release_preparation()

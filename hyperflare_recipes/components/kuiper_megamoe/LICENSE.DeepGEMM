@@ -74,9 +74,6 @@ Attribution & Provenance Note for hyperflare_recipes/components/kuiper_megamoe/
      indirection (plus optional sm103_expert_mover Dekker/RCU enter + live_slot_map snapshot + predict_ring offload)
      using a single packed dual-tier warp prefix sum to keep HBM tiles [0, nh) strictly before Grace C2C tiles [nh, nh+ng).
    - Replaced Inkling 2 fouroversix quantization with ModelOpt static-a1_gscale NVFP4 quantization (R128c4 scales).
-   - Added double-buffered (frame_index & 1) + ping-pong (layer & 1) 128B-cacheline-aligned HyperFlare MappedHost
-     mailbox publication + glm53_peer_leave step-end sentinel.
-
 
 3. DeepGEMM, CUTLASS, and CuTe headers are not copied here; kernels build against the headers installed in the
    HyperFlare serving/export environment.

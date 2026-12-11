@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: MIT
 //
-// GLM-5.3 fused Router + ModelOpt NVFP4 Quantizer + Dynamic 3-Tier MegaMoE Task-Table
-// + Double-Buffered RTX Persistent Peer Mailbox Publisher (SM103 / SM100, single launch).
+// GLM-5.3 fused Router + ModelOpt NVFP4 Quantizer + Dynamic 2-Tier MegaMoE Task-Table
+// for SM103 / SM100 (single launch).
 //
 // Derived from chronarion/ink2 mega/route5.cu (MIT) and HyperFlare sm103_mover_kernel/mover_kernels.cu.
 //
@@ -19,7 +19,7 @@
 //   2. ModelOpt NVFP4 input quantization: layer-shared calibrated a1_gscale (no per-row dynamic amax
 //      reduction required); each thread quantizes block t (0..255) and block t+256 (t < 128) into
 //      packed E2M1x2 + R128c4 E4M3 scales directly matching sm100_glm53_nvfp4_mega.cuh.
-//   3. Dynamic 3-tier indirection (NEVER static compile-time splits):
+//   3. Dynamic tier indirection (NEVER static compile-time splits):
 //      - Direct mode (default): reads live device arrays expert_to_slot[256] and slot_tier[256]
 //        (0 = HBM, 1 = RTX, 2 = GRACE, -1 = disabled).
 //      - Live sm103_expert_mover RCU mode (F_DYNAMIC_MOVER): token block 0 executes Dekker half 1
@@ -30,11 +30,6 @@
 //      - Packed dual-tier warp prefix sum (nt_hbm | (nt_grace << 16)) partitions ALL active HBM tiles
 //        contiguously into [0, nh) and ALL active Grace tiles contiguously into [nh, nh + ng), writing
 //        tile_expert[tile] = live_local_slot regardless of arbitrary expert permutation!
-//   4. HyperFlare 2-rank double-buffered mailbox (frame = frame_index ? (*frame_index & 1) : 0):
-//      - All mailbox regions are 128-byte aligned (BOX_X / BOX_Y 4096-byte page aligned, 2 ping-pong
-//        slots per frame indexed by layer & 1).
-//      - Sequence counters OFF_PSEQ[2] are maintained independently per frame so consecutive steps
-//        never collide across Flare ThreadedExecutor's double-buffered CUDA graph replays.
 //
 // Build (SM103 / SM100):
 //   nvcc --cubin --gpu-architecture=sm_103a -O3 --fmad=false -std=c++20 \
@@ -54,7 +49,6 @@ constexpr int TOPK = 8;
 constexpr int MAXT = 64;
 constexpr int MT = 16;
 constexpr int MAX_TILES = 288;
-constexpr int MAX_LAYERS = 80;
 
 constexpr int KG = 1024;
 constexpr int GROUPS = H / KG;         // 6
@@ -76,10 +70,7 @@ constexpr int32_t TIER_GRACE = 2;
 
 // RouteArgs.flags bits
 enum : uint32_t {
-    F_WRITE_X = 1u << 0,          // copy BF16 input rows into active frame's BOX_X[layer & 1]
     F_MEGA = 1u << 1,             // build two-part MegaMoE task table + quantize + launch_dependents
-    F_PEER = 1u << 2,             // publish RTX persistent peer mailbox (done=0, gam, fence.sys, ids, head)
-    F_PEER_EARLY = 1u << 3,       // publish early row ready words (BOX_EARLY, BOX_EHEAD) while routers run
     F_DYNAMIC_MOVER = 1u << 4,    // Dekker RCU enter + snapshot live_slot_map + predict_ring offload
     F_COUNT = 1u << 5,            // accumulate per-expert route counts into acc[256]
     F_TRAP_ON_TIMEOUT = 1u << 6,  // trap on wait timeout after setting error_flag (default: clean exit)
@@ -91,30 +82,13 @@ constexpr uint32_t kRouteErrSdoneTimeout = 1u << 9;
 constexpr uint32_t kRouteErrRcuTimeout = 1u << 10;
 constexpr uint32_t kRouteErrTileOverflow = 1u << 11;
 
-// ---- Canonical KuiperMegaMailboxLayout (exact match with glm53_megamoe.py) ------------
-// Every region is 128-byte aligned; BOX_X / BOX_Y are 4096-byte aligned with 2 ping-pong slots (layer & 1).
-constexpr uint32_t NO_ID = 511u;
-constexpr uint32_t BOX_HEAD = 0u;                                                // u64 head (+0), u64 ehead (+8), u32 err (+16)
-constexpr uint32_t BOX_EHEAD = 8u;
-constexpr uint32_t BOX_IDS = 128u;                                               // u32 [64][8] = 2048 B
-constexpr uint32_t BOX_GAM = BOX_IDS + MAXT * TOPK * 4u;                         // 2176, f32 [64][8] = 2048 B
-constexpr uint32_t BOX_EARLY = BOX_GAM + MAXT * TOPK * 4u;                       // 4224, u32 [64] = 256 B
-constexpr uint32_t BOX_STAT = BOX_EARLY + MAXT * 4u;                             // 4480, u32 [4] + u64 = 128 B line
-constexpr uint32_t BOX_DONE = BOX_STAT + 128u;                                   // 4608, 80 * 128 B = 10240 B
-constexpr uint32_t BOX_X = 16384u;                                               // 4096-aligned, 2 * X_SLOT_BYTES
-constexpr uint32_t X_SLOT_BYTES = ((MAXT * H * 2u + 4095u) / 4096u) * 4096u;     // 786432 B
-constexpr uint32_t BOX_Y = BOX_X + 2u * X_SLOT_BYTES;                            // 1589248, 2 * Y_SLOT_BYTES
-constexpr uint32_t Y_SLOT_BYTES = ((MAXT * H * 4u + 4095u) / 4096u) * 4096u;     // 1572864 B
-constexpr uint32_t FRAME_BYTES = BOX_Y + 2u * Y_SLOT_BYTES;                      // 4734976 B
-
 // ---- Scratch buffer layout (one per Rank-0 device, shared across all 75 layers) -----------------------------
 constexpr uint32_t OFF_RDONE = 0u;                                               // 128 B line
 constexpr uint32_t OFF_SDONE = 128u;                                             // 128 B line
 constexpr uint32_t OFF_RCU_DONE = 256u;                                          // 128 B line
 constexpr uint32_t OFF_ERR = 384u;                                               // 128 B line
-constexpr uint32_t OFF_PSEQ = 512u;                                              // uint32_t[2]: seq per double-buffered frame
-constexpr uint32_t OFF_TIER = 640u;                                              // int32_t[256] = 1024 B (RCU snapshot)
-constexpr uint32_t OFF_SLOT = 1664u;                                             // int32_t[256] = 1024 B (RCU snapshot)
+constexpr uint32_t OFF_TIER = 512u;                                              // int32_t[256] = 1024 B (RCU snapshot)
+constexpr uint32_t OFF_SLOT = 1536u;                                             // int32_t[256] = 1024 B (RCU snapshot)
 constexpr uint32_t OFF_PART = 3072u;                                             // fp32 [64][256][8] = 524288 B
 constexpr uint32_t OFF_SID = OFF_PART + MAXT * E * 8u * 4u;                      // int32_t [512] = 2048 B
 constexpr uint32_t OFF_STAMP = OFF_SID + MAXT * TOPK * 4u;                       // int64_t [64] = 512 B
@@ -171,12 +145,7 @@ struct RouteArgs {
     uint32_t* layer_epoch;            // [1] Dekker RCU epoch (even -> odd here; odd -> even in MegaMoE)
     uint8_t* mover_queue_hdr;         // MoverQueueHeader* for predict_ring offload (nullable)
 
-    // Cross-GPU RTX mailbox (MappedHost device view) + double-buffered Flare frame selector
-    uint8_t* mailbox_base;            // base of frame 0 mailbox (nullable if !F_PEER && !F_WRITE_X)
-    const uint32_t* frame_index;      // [1] device frame counter (nullable -> frame 0)
-    uint64_t frame_bytes;             // stride between frame 0 and frame 1 mailboxes (FRAME_BYTES)
-
-    // Optional standalone non-peer RTX outputs (used only when !F_PEER and non-null)
+    // Optional standalone non-peer RTX outputs (used when non-null)
     int32_t* idsb;                    // [T * TOPK] local RTX slot or -1
     float* gamb;                      // [T * TOPK] FP32 routing weight or 0
 
@@ -189,28 +158,12 @@ struct RouteArgs {
 
     // Scalar call metadata
     int32_t T;                        // active batch tokens (1..64)
-    int32_t layer;                    // MoE step index (0..74 for PredictEntry::layer_idx & mailbox)
-    int32_t num_r0_experts;           // count of Rank-0 experts in live_slot_map (256 for TP1, 166 for TP2)
+    int32_t layer;                    // MoE step index (0..74 for PredictEntry::layer_idx)
+    int32_t num_r0_experts;           // count of Rank-0 experts in live_slot_map (256 for TP1)
     int32_t max_predict_rows;         // max T for predict_ring offload (e.g. 64)
     float route_scale;                // GLM-5.3 routed_scaling_factor (e.g. 2.5f)
     uint32_t flags;                   // F_* bitmask
 };
-
-// ---- PTX & bitpacking helpers -------------------------------------------------------------------------------
-__host__ __device__ constexpr uint32_t next_seq(uint32_t s) {
-    return ((s + 1u) & 0x7fffffu) == 0u
-        ? (s + 2u)
-        : ((((s + 1u) & 0x7fffffu) == 0x7fffffu) ? (s + 3u) : (s + 1u));
-}
-
-__host__ __device__ constexpr uint32_t id_word(uint32_t seq, uint32_t local_id) {
-    return (seq << 9) | (local_id & NO_ID);
-}
-
-__host__ __device__ constexpr unsigned long long head_word(uint32_t seq, uint32_t layer, uint32_t rows) {
-    return (static_cast<unsigned long long>(seq) << 32) | (static_cast<unsigned long long>(layer & 0xffu) << 8) |
-           static_cast<unsigned long long>(rows & 0xffu);
-}
 
 #if defined(__CUDACC__)
 
@@ -258,10 +211,6 @@ __device__ __forceinline__ uint2 ldcg2(const void* p) {
                  : "l"(p)
                  : "memory");
     return v;
-}
-
-__device__ __forceinline__ void fence_sys() {
-    asm volatile("fence.acq_rel.sys;" ::: "memory");
 }
 
 __device__ __forceinline__ void record_error(const RouteArgs& a, uint32_t bits) {
@@ -402,7 +351,7 @@ __device__ __forceinline__ void router(const RouteArgs& a, char* sm) {
     if (t == 0) atomicAdd(reinterpret_cast<unsigned int*>(a.scratch + OFF_RDONE), 1u);
 }
 
-// ---- Token blocks (T blocks: quantize, Dekker RCU snapshot, Top-8, mailbox, dynamic 2-part task table) ------
+// ---- Token blocks (T blocks: quantize, Dekker RCU snapshot, Top-8, dynamic 2-part task table) ---------------
 __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
     const int tok = blockIdx.x - NR;
     const int t = threadIdx.x;
@@ -411,7 +360,6 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
     const int T = a.T;
     const bool first = (tok == 0);
     const bool mega = (a.flags & F_MEGA) != 0u;
-    const bool peer = (a.flags & F_PEER) != 0u;
     const bool dyn_mover = (a.flags & F_DYNAMIC_MOVER) != 0u;
 
     // Shared memory layout (~6.5 KiB total, always <= router SMEM)
@@ -439,76 +387,36 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
 
     // Dynamic per-step padding mask is produced by the preceding kernel on this stream; read strictly after pdl_wait().
     const bool pad = (a.padding != nullptr) && (a.padding[tok] != 0u);
-
-    // Active double-buffered mailbox frame (Flare ThreadedExecutor frame_index & 1)
-    const uint32_t frame = (a.frame_index != nullptr) ? (ldcg(a.frame_index) & 1u) : 0u;
-    uint8_t* fbox = (a.mailbox_base != nullptr)
-        ? (a.mailbox_base + static_cast<size_t>(frame) * static_cast<size_t>(a.frame_bytes))
-        : nullptr;
-    const uint32_t pseq = peer
-        ? next_seq(*reinterpret_cast<const uint32_t*>(a.scratch + OFF_PSEQ + frame * 4u))
-        : 0u;
     const float a1_gs = (a.a1_gscale != nullptr) ? (*a.a1_gscale) : 1.0f;
 
-    // 1. ModelOpt NVFP4 input quantization (while router blocks run) + ping-pong BOX_X copy.
+    // 1. ModelOpt NVFP4 input quantization (while router blocks run).
     //    H = 6144 = 384 blocks of 16 -> thread t handles block t (0..255) and block t+256 (t < 128).
-    uint16_t* xb_slot = (fbox != nullptr && (a.flags & F_WRITE_X))
-        ? reinterpret_cast<uint16_t*>(fbox + BOX_X + static_cast<size_t>(a.layer & 1) * X_SLOT_BYTES)
-        : nullptr;
-
     uint32_t q0_w0 = 0u, q0_w1 = 0u, sb0 = 0u;
     uint32_t q1_w0 = 0u, q1_w1 = 0u, sb1 = 0u;
-    {
+    if (mega) {
         const uint4* src0 = reinterpret_cast<const uint4*>(a.x + static_cast<size_t>(tok) * H + 16 * t);
         const uint4 p0 = src0[0], p1 = src0[1];
-        if (xb_slot != nullptr) {
-            uint4* dst0 = reinterpret_cast<uint4*>(xb_slot + static_cast<size_t>(tok) * H + 16 * t);
-            dst0[0] = p0;
-            dst0[1] = p1;
+        float v0[16];
+        const uint32_t pw[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v0[2 * j] = __uint_as_float(pw[j] << 16);
+            v0[2 * j + 1] = __uint_as_float(pw[j] & 0xffff0000u);
         }
-        if (mega) {
-            float v0[16];
-            const uint32_t pw[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                v0[2 * j] = __uint_as_float(pw[j] << 16);
-                v0[2 * j + 1] = __uint_as_float(pw[j] & 0xffff0000u);
-            }
-            kuiper_mega::swiglu::quantize_block_modelopt(v0, a1_gs, q0_w0, q0_w1, sb0);
-        }
+        kuiper_mega::swiglu::quantize_block_modelopt(v0, a1_gs, q0_w0, q0_w1, sb0);
     }
-    if (t < SC - THREADS) {
+    if (mega && t < SC - THREADS) {
         const int b1 = t + THREADS;
         const uint4* src1 = reinterpret_cast<const uint4*>(a.x + static_cast<size_t>(tok) * H + 16 * b1);
         const uint4 p0 = src1[0], p1 = src1[1];
-        if (xb_slot != nullptr) {
-            uint4* dst1 = reinterpret_cast<uint4*>(xb_slot + static_cast<size_t>(tok) * H + 16 * b1);
-            dst1[0] = p0;
-            dst1[1] = p1;
+        float v1[16];
+        const uint32_t pw[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v1[2 * j] = __uint_as_float(pw[j] << 16);
+            v1[2 * j + 1] = __uint_as_float(pw[j] & 0xffff0000u);
         }
-        if (mega) {
-            float v1[16];
-            const uint32_t pw[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                v1[2 * j] = __uint_as_float(pw[j] << 16);
-                v1[2 * j + 1] = __uint_as_float(pw[j] & 0xffff0000u);
-            }
-            kuiper_mega::swiglu::quantize_block_modelopt(v1, a1_gs, q1_w0, q1_w1, sb1);
-        }
-    }
-
-    // Optional early-row notification to RTX persistent peer while routers still run.
-    if (peer && fbox != nullptr && (a.flags & F_PEER_EARLY) != 0u) {
-        __syncthreads();
-        if (t == 0) {
-            fence_sys();
-            *reinterpret_cast<volatile uint32_t*>(fbox + BOX_EARLY + tok * 4u) = pseq;
-            if (first) {
-                *reinterpret_cast<volatile unsigned long long*>(fbox + BOX_EHEAD) =
-                    head_word(pseq, static_cast<uint32_t>(a.layer), static_cast<uint32_t>(T));
-            }
-        }
+        kuiper_mega::swiglu::quantize_block_modelopt(v1, a1_gs, q1_w0, q1_w1, sb1);
     }
 
     // 2. Dynamic tier snapshot (overlapped with router MMA execution!).
@@ -643,7 +551,7 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
         const bool in_rtx = pick && !pad && (tr_pick == TIER_RTX) && (sl_pick >= 0);
 
         if (pick) {
-            if (!peer && a.idsb != nullptr) {
+            if (a.idsb != nullptr) {
                 a.idsb[tok * TOPK + lane] = in_rtx ? sl_pick : -1;
             }
             atomicExch(
@@ -665,32 +573,11 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
         if (pick && mega && a.m.slot_gammas != nullptr) {
             a.m.slot_gammas[tok * TOPK + lane] = wgt;
         }
-        if (pick && !peer && a.gamb != nullptr) {
+        if (pick && a.gamb != nullptr) {
             a.gamb[tok * TOPK + lane] = in_rtx ? wgt : 0.0f;
         }
         if (pick && !pad && (a.flags & F_COUNT) != 0u && a.m.acc != nullptr) {
             atomicAdd(a.m.acc + pos, 1ull);
-        }
-
-        // Publish RTX persistent peer mailbox: done=0 (tok 0), gam, fence.acq_rel.sys, ids, head (tok 0).
-        if (peer && fbox != nullptr) {
-            if (pick) {
-                reinterpret_cast<float*>(fbox + BOX_GAM)[tok * TOPK + lane] = in_rtx ? wgt : 0.0f;
-            }
-            if (first && lane == 0) {
-                *reinterpret_cast<volatile uint32_t*>(fbox + BOX_DONE + static_cast<size_t>(a.layer) * 128u) = 0u;
-            }
-            __syncwarp();
-            if (lane == 0) fence_sys();
-            __syncwarp();
-            if (pick) {
-                reinterpret_cast<uint32_t*>(fbox + BOX_IDS)[tok * TOPK + lane] =
-                    id_word(pseq, in_rtx ? static_cast<uint32_t>(sl_pick) : NO_ID);
-            }
-            if (first && lane == 0) {
-                *reinterpret_cast<volatile unsigned long long*>(fbox + BOX_HEAD) =
-                    head_word(pseq, static_cast<uint32_t>(a.layer), static_cast<uint32_t>(T));
-            }
         }
 
         // Wait for all token blocks to publish their Top-8 picks into OFF_SID.
@@ -698,10 +585,6 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
             if (!wait_word(a, OFF_SDONE, s0, static_cast<uint32_t>(T), kRouteErrSdoneTimeout)) {
                 *s_ok = 0u;
             }
-        }
-        // Advance per-frame sequence number ONLY after all T token blocks have read the prior OFF_PSEQ.
-        if (peer && fbox != nullptr && first && lane == 0 && *s_ok != 0u) {
-            *reinterpret_cast<uint32_t*>(a.scratch + OFF_PSEQ + frame * 4u) = pseq;
         }
     }
     __syncthreads();
@@ -844,10 +727,6 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
         if (t == 0) {
             a.m.num_tiles[0] = nh;
             a.m.num_tiles[1] = ng;
-            // When !F_PEER (non-persistent test mode), zero done word here if mailbox is present.
-            if (!peer && fbox != nullptr) {
-                *reinterpret_cast<volatile uint32_t*>(fbox + BOX_DONE + static_cast<size_t>(a.layer) * 128u) = 0u;
-            }
         }
         if (t < 192) {
             a.m.task_counts[t] = 0u;
@@ -912,15 +791,7 @@ extern "C" __global__ void glm53_route_info_kernel(uint32_t* out) {
         out[4] = kuiper_route::THREADS;
         out[5] = kuiper_route::ET * kuiper_route::ROWB;
         out[6] = kuiper_route::ROWB;
-        out[7] = kuiper_route::BOX_IDS;
-        out[8] = kuiper_route::BOX_GAM;
-        out[9] = kuiper_route::BOX_EARLY;
-        out[10] = kuiper_route::BOX_STAT;
-        out[11] = kuiper_route::BOX_DONE;
-        out[12] = kuiper_route::BOX_X;
-        out[13] = kuiper_route::BOX_Y;
-        out[14] = kuiper_route::FRAME_BYTES;
-        out[15] = kuiper_route::MAX_TILES;
+        out[7] = kuiper_route::MAX_TILES;
     }
 }
 

@@ -44,7 +44,9 @@ class WeakHandleRegistry(Generic[T]):
     def release(self, handle: int) -> None:
         """Release one lease on a deduplicated handle, removing it when the last lease ends."""
         key = int(handle)
-        remaining = self._leases.get(key, 0) - 1
+        if key not in self._leases:
+            return
+        remaining = self._leases[key] - 1
         if remaining > 0:
             self._leases[key] = remaining
             return

@@ -61,10 +61,7 @@ TIER_GRACE = 2
 TIER_NONE = -1
 
 # RouteArgs.flags matching glm53_route_mega.cu
-ROUTE_F_WRITE_X = 1 << 0
 ROUTE_F_MEGA = 1 << 1
-ROUTE_F_PEER = 1 << 2
-ROUTE_F_PEER_EARLY = 1 << 3
 ROUTE_F_DYNAMIC_MOVER = 1 << 4
 ROUTE_F_COUNT = 1 << 5
 ROUTE_F_TRAP_ON_TIMEOUT = 1 << 6
@@ -211,9 +208,6 @@ class RouteArgs(ctypes.Structure):
         ("tier2_map", ctypes.c_void_p),
         ("layer_epoch", ctypes.c_void_p),
         ("mover_queue_hdr", ctypes.c_void_p),
-        ("mailbox_base", ctypes.c_void_p),
-        ("frame_index", ctypes.c_void_p),
-        ("frame_bytes", ctypes.c_uint64),
         ("idsb", ctypes.c_void_p),
         ("gamb", ctypes.c_void_p),
         ("error_flag", ctypes.c_void_p),
@@ -929,7 +923,7 @@ class Glm53MegaRuntime:
             self.fn_route = _cu_ok(self.cu, self.cu.cuModuleGetFunction(self.route_mod, b"glm53_route_mega_kernel"))
             self.fn_route_info = _cu_ok(self.cu, self.cu.cuModuleGetFunction(self.route_mod, b"glm53_route_info_kernel"))
 
-            rinfo = torch.zeros(16, dtype=torch.int32, device=self.device)
+            rinfo = torch.zeros(8, dtype=torch.int32, device=self.device)
             p_rinfo = ctypes.c_void_p(rinfo.data_ptr())
             rarr = (ctypes.c_void_p * 1)(ctypes.addressof(p_rinfo))
             _cu_ok(self.cu, self.cu.cuLaunchKernel(self.fn_route_info, 1, 1, 1, 1, 1, 1, 0, self._stream(), ctypes.addressof(rarr), 0))
@@ -942,7 +936,7 @@ class Glm53MegaRuntime:
             self.route_threads = int(rv[4])
             self.route_w_smem = int(rv[5])
             self.route_rowb = int(rv[6])
-            assert rv[15] == max_tiles, f"glm53_route_mega.cu max_tiles ABI mismatch: cuda={rv[15]} py={max_tiles}"
+            assert rv[7] == max_tiles, f"glm53_route_mega.cu max_tiles ABI mismatch: cuda={rv[7]} py={max_tiles}"
 
             aligned_max_tokens = ((max_tokens + 7) // 8) * 8
             max_route_smem = self.route_w_smem + aligned_max_tokens * self.route_rowb
@@ -1039,9 +1033,6 @@ class Glm53MegaRuntime:
             tier2_map=0 if tier2_map is None else tier2_map.data_ptr(),
             layer_epoch=0 if layer_epoch is None else layer_epoch.data_ptr(),
             mover_queue_hdr=0 if mover_queue_hdr is None else mover_queue_hdr.data_ptr(),
-            mailbox_base=0,
-            frame_index=0,
-            frame_bytes=0,
             idsb=0 if idsb is None else idsb.data_ptr(),
             gamb=0 if gamb is None else gamb.data_ptr(),
             error_flag=0 if error_flag is None else error_flag.data_ptr(),
