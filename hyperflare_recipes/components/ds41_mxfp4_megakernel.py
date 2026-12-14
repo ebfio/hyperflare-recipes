@@ -180,6 +180,154 @@ def _zero_layer_ws_fake(workspace):
     pass
 
 
+_LAYER_STEER_LAUNCH_PARAMS = (
+    "steer_scale",
+    "steer_alpha",
+    "steer_dir",
+    "steer_gain_delta",
+)
+_FFN_STEER_LAUNCH_PARAMS = (
+    "steer_scale",
+    "steer_alpha",
+    "steer_dir",
+)
+
+
+def _is_pointer_aligned(tensor: torch.Tensor, align: int) -> bool:
+    """Return True when a concrete tensor's base address is a multiple of ``align`` bytes."""
+    if tensor.device.type == "meta" or torch.compiler.is_compiling():
+        return True
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    if isinstance(tensor, FakeTensor):
+        return True
+    return (int(tensor.data_ptr()) % align) == 0
+
+
+def w4a8_layer_megakernel_supports_steering() -> bool:
+    """Return True when installed ``b12x`` full-layer W4A8 megakernel supports inline steering."""
+    if not _HAS_PERSISTENT_MOE:
+        return False
+    from .weights import _accepts_explicit_kwarg
+
+    return bool(
+        _accepts_explicit_kwarg(compile_w4a8_persistent_layer, "steer_enabled")
+        and all(
+            _accepts_explicit_kwarg(launch_w4a8_persistent_layer, name)
+            for name in _LAYER_STEER_LAUNCH_PARAMS
+        )
+    )
+
+
+def w4a8_ffn_megakernel_supports_steering() -> bool:
+    """Return True when installed ``b12x`` FFN-only W4A8 megakernel supports inline steering."""
+    if not _HAS_PERSISTENT_MOE:
+        return False
+    from .weights import _accepts_explicit_kwarg
+
+    return bool(
+        _accepts_explicit_kwarg(compile_w4a8_persistent_ffn, "steer_enabled")
+        and all(
+            _accepts_explicit_kwarg(launch_w4a8_persistent_ffn, name)
+            for name in _FFN_STEER_LAUNCH_PARAMS
+        )
+    )
+
+
+def _validate_steering_tensors(
+    steering,
+    *,
+    hidden: int,
+    device: torch.device,
+    require_gain_delta: bool,
+) -> tuple[bool, str]:
+    """Validate bound ``LayerSteering`` tensors for inline CuTe megakernel execution."""
+    alpha = getattr(steering, "alpha_tensor", None)
+    direction = getattr(steering, "direction", None)
+    if (
+        not isinstance(alpha, torch.Tensor)
+        or alpha.dtype != torch.float32
+        or tuple(alpha.shape) != (1,)
+        or not alpha.is_contiguous()
+        or alpha.device != device
+    ):
+        return (
+            False,
+            "steering.alpha_tensor must be contiguous FP32[1] on the target device",
+        )
+    if not _is_pointer_aligned(alpha, 4):
+        return False, "steering.alpha_tensor data pointer must be 4-byte aligned"
+    if (
+        not isinstance(direction, torch.Tensor)
+        or direction.dtype != torch.float32
+        or tuple(direction.shape) != (hidden,)
+        or not direction.is_contiguous()
+        or direction.device != device
+    ):
+        return (
+            False,
+            f"steering.direction must be contiguous FP32[{hidden}] on the target device",
+        )
+    if not _is_pointer_aligned(direction, 16):
+        return False, "steering.direction data pointer must be 16-byte aligned"
+    if require_gain_delta:
+        gain_delta = getattr(steering, "attention_gain_delta", None)
+        if (
+            not isinstance(gain_delta, torch.Tensor)
+            or gain_delta.dtype != torch.float32
+            or tuple(gain_delta.shape) != (hidden,)
+            or not gain_delta.is_contiguous()
+            or gain_delta.device != device
+        ):
+            return (
+                False,
+                f"steering.attention_gain_delta must be contiguous FP32[{hidden}] on the target device",
+            )
+        if not _is_pointer_aligned(gain_delta, 4):
+            return (
+                False,
+                "steering.attention_gain_delta data pointer must be 4-byte aligned",
+            )
+    return True, ""
+
+
+def _prepare_steer_scale(
+    token_scale: torch.Tensor | None,
+    *,
+    tokens: int,
+    device: torch.device,
+    steer_enabled: bool,
+    label: str,
+) -> torch.Tensor | None:
+    """Validate and canonicalize per-token steering scale to contiguous ``FP32[M]``."""
+    if not steer_enabled:
+        if token_scale is not None:
+            raise ValueError(
+                f"{label} does not support non-None token_scale when steer_enabled=False"
+            )
+        return None
+    if token_scale is None:
+        raise ValueError(f"steering-enabled {label} requires non-None token_scale")
+    if (
+        not isinstance(token_scale, torch.Tensor)
+        or token_scale.dtype != torch.float32
+        or tuple(token_scale.shape) not in ((tokens,), (tokens, 1))
+    ):
+        desc = (
+            f"{token_scale.dtype}{tuple(token_scale.shape)}"
+            if isinstance(token_scale, torch.Tensor)
+            else type(token_scale).__name__
+        )
+        raise ValueError(
+            f"{label} token_scale must be FP32[{tokens}] or FP32[{tokens}, 1], got {desc}"
+        )
+    if token_scale.device != device:
+        raise ValueError(
+            f"{label} token_scale device {token_scale.device} must match input device {device}"
+        )
+    return token_scale.contiguous().view(tokens)
+
+
 def _resolve_ffn_regime(tokens: int) -> int:
     return int(resolve_regime_max_rows(int(tokens)))
 
@@ -575,6 +723,9 @@ def _run_ds41_mxfp4_ffn_megakernel(
     sh_gu_scale_mma: torch.Tensor,
     sh_dn_vals: torch.Tensor,
     sh_dn_scale_mma: torch.Tensor,
+    steer_scale: torch.Tensor | None,
+    steer_alpha: torch.Tensor | None,
+    steer_dir: torch.Tensor | None,
     workspace: torch.Tensor,
     out: torch.Tensor,
     handle: int,
@@ -600,6 +751,9 @@ def _run_ds41_mxfp4_ffn_megakernel(
         sh_gu_scale_mma=sh_gu_scale_mma,
         sh_dn_vals=sh_dn_vals,
         sh_dn_scale_mma=sh_dn_scale_mma,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
         workspace=workspace,
         out=out,
     )
@@ -620,6 +774,9 @@ def _fake_ds41_mxfp4_ffn_megakernel(
     sh_gu_scale_mma,
     sh_dn_vals,
     sh_dn_scale_mma,
+    steer_scale,
+    steer_alpha,
+    steer_dir,
     workspace,
     out,
     handle,
@@ -639,6 +796,11 @@ class PreparedDS41Mxfp4Megakernel:
       device-side ``num_valid_tokens`` / ``positions`` padding skip, and SM120 PDL chaining.
     """
 
+    weight_pack: str = "standard"
+    steer_enabled: bool = False
+    steer_alpha: torch.Tensor | None = None
+    steer_dir: torch.Tensor | None = None
+
     @staticmethod
     def fits(
         source: torch.Tensor,
@@ -650,9 +812,27 @@ class PreparedDS41Mxfp4Megakernel:
         swiglu_limit: float | None,
         enabled: bool = True,
         max_rows: int = PERSISTENT_FFN_MAX_ROWS,
+        steering=None,
     ) -> bool:
         if not enabled or not _HAS_PERSISTENT_MOE:
             return False
+        if steering is not None:
+            tokens = int(source.shape[0]) if source.ndim >= 1 else 0
+            if not w4a8_ffn_megakernel_supports_steering():
+                return _reject(
+                    source.device,
+                    tokens,
+                    "b12x W4A8 persistent FFN megakernel does not support inline steering",
+                    tag="DS41-MEGA",
+                )
+            steer_ok, steer_reason = _validate_steering_tensors(
+                steering,
+                hidden=int(source.shape[1]) if source.ndim == 2 else PERSISTENT_FFN_HIDDEN,
+                device=source.device,
+                require_gain_delta=False,
+            )
+            if not steer_ok:
+                return _reject(source.device, tokens, steer_reason, tag="DS41-MEGA")
         ok, _ = _validate_ffn_weights(
             source,
             expert_weights,
@@ -678,6 +858,7 @@ class PreparedDS41Mxfp4Megakernel:
         has_valid_tokens: bool,
         score_func: str = "sqrtsoftplus",
         use_pdl: bool = True,
+        steering=None,
     ):
         self.device = source.device
         self.tokens = int(source.shape[0])
@@ -691,6 +872,25 @@ class PreparedDS41Mxfp4Megakernel:
         self.has_image_mask = bool(has_image_mask)
         self.has_valid_tokens = bool(has_valid_tokens)
         self.use_pdl = bool(use_pdl)
+        self.steer_enabled = steering is not None
+        if self.steer_enabled:
+            if not w4a8_ffn_megakernel_supports_steering():
+                raise ValueError(
+                    "b12x W4A8 persistent FFN megakernel does not support inline steering"
+                )
+            steer_ok, steer_reason = _validate_steering_tensors(
+                steering,
+                hidden=self.hidden,
+                device=self.device,
+                require_gain_delta=False,
+            )
+            if not steer_ok:
+                raise ValueError(steer_reason)
+            self.steer_alpha = steering.alpha_tensor
+            self.steer_dir = steering.direction
+        else:
+            self.steer_alpha = None
+            self.steer_dir = None
 
         self.w_router = expert_weights.router
         self.correction_bias = expert_weights.correction
@@ -745,6 +945,8 @@ class PreparedDS41Mxfp4Megakernel:
             self.sh_gu_scale_mma,
             self.sh_dn_vals,
             self.sh_dn_scale_mma,
+            self.steer_alpha,
+            self.steer_dir,
         ):
             if t is not None:
                 record_numeric_tensor(t)
@@ -769,6 +971,7 @@ class PreparedDS41Mxfp4Megakernel:
             self.csf_inline,
             self.cps,
             self.weight_pack,
+            self.steer_enabled,
         )
         if int(self.device.index or 0) == 0 and act_key not in _LOGGED_ACTIVATIONS:
             _LOGGED_ACTIVATIONS.add(act_key)
@@ -778,11 +981,12 @@ class PreparedDS41Mxfp4Megakernel:
                 f"E={self.experts} K={self.top_k} csf_inline={self.csf_inline} "
                 f"cps={self.cps} has_img={self.has_image_mask} "
                 f"has_valid={self.has_valid_tokens} sh_dn_k={self.sh_dn_k_stride} "
-                f"weight_pack={self.weight_pack}",
+                f"weight_pack={self.weight_pack} steer={self.steer_enabled}",
                 flush=True,
             )
 
     def _compile(self):
+        steer_kwargs = {"steer_enabled": True} if self.steer_enabled else {}
         return compile_w4a8_persistent_ffn(
             int(self.device.index or 0),
             num_experts=self.experts,
@@ -795,6 +999,7 @@ class PreparedDS41Mxfp4Megakernel:
             score_func=self.score_func,
             csf_inline=self.csf_inline,
             **_weight_pack_kwargs(compile_w4a8_persistent_ffn, self.weight_pack),
+            **steer_kwargs,
         )
 
     def _finalize(self):
@@ -826,9 +1031,31 @@ class PreparedDS41Mxfp4Megakernel:
         sh_gu_scale_mma: torch.Tensor,
         sh_dn_vals: torch.Tensor,
         sh_dn_scale_mma: torch.Tensor,
+        steer_scale: torch.Tensor | None = None,
+        steer_alpha: torch.Tensor | None = None,
+        steer_dir: torch.Tensor | None = None,
         workspace: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
+        if self.steer_enabled:
+            if steer_scale is None or steer_alpha is None or steer_dir is None:
+                raise ValueError(
+                    "steering-enabled W4A8 persistent FFN megakernel launch requires "
+                    "steer_scale, steer_alpha, and steer_dir"
+                )
+        elif steer_scale is not None or steer_alpha is not None or steer_dir is not None:
+            raise ValueError(
+                "unsteered W4A8 persistent FFN megakernel launch does not accept steering tensors"
+            )
+        steer_kwargs: dict[str, object] = {}
+        if self.steer_enabled:
+            from .weights import _accepts_explicit_kwarg
+
+            steer_kwargs["steer_scale"] = steer_scale
+            steer_kwargs["steer_alpha"] = steer_alpha
+            steer_kwargs["steer_dir"] = steer_dir
+            if _accepts_explicit_kwarg(launch_w4a8_persistent_ffn, "steer_enabled"):
+                steer_kwargs["steer_enabled"] = True
         launch_w4a8_persistent_ffn(
             y_norm=y_norm,
             w_router=w_router,
@@ -858,6 +1085,7 @@ class PreparedDS41Mxfp4Megakernel:
             score_func=self.score_func,
             csf_inline=self.csf_inline,
             **_weight_pack_kwargs(launch_w4a8_persistent_ffn, self.weight_pack),
+            **steer_kwargs,
         )
 
     def __call__(
@@ -867,7 +1095,21 @@ class PreparedDS41Mxfp4Megakernel:
         image_mask: torch.Tensor | None = None,
         num_valid_tokens: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
+        token_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        steer_scale = _prepare_steer_scale(
+            token_scale,
+            tokens=int(y_norm.shape[0]),
+            device=y_norm.device,
+            steer_enabled=self.steer_enabled,
+            label="W4A8 persistent FFN megakernel",
+        )
+        steer_alpha = self.steer_alpha if self.steer_enabled else None
+        steer_dir = self.steer_dir if self.steer_enabled else None
+        if self.steer_enabled and (steer_alpha is None or steer_dir is None):
+            raise ValueError(
+                "steering-enabled W4A8 persistent FFN megakernel is missing bound steering tensors"
+            )
         out = torch.empty_like(y_norm)
         im_u8 = None
         if image_mask is not None and self.has_image_mask:
@@ -889,6 +1131,9 @@ class PreparedDS41Mxfp4Megakernel:
             self.sh_gu_scale_mma,
             self.sh_dn_vals,
             self.sh_dn_scale_mma,
+            steer_scale,
+            steer_alpha,
+            steer_dir,
             self.workspace,
             out,
             self.handle,
@@ -927,6 +1172,10 @@ def _run_ds41_mxfp4_layer_megakernel(
     sh_gu_scale_mma: torch.Tensor,
     sh_dn_vals: torch.Tensor,
     sh_dn_scale_mma: torch.Tensor,
+    steer_scale: torch.Tensor | None,
+    steer_alpha: torch.Tensor | None,
+    steer_dir: torch.Tensor | None,
+    steer_gain_delta: torch.Tensor | None,
     workspace: torch.Tensor,
     combined_out: torch.Tensor,
     resid1: torch.Tensor,
@@ -965,6 +1214,10 @@ def _run_ds41_mxfp4_layer_megakernel(
         sh_gu_scale_mma=sh_gu_scale_mma,
         sh_dn_vals=sh_dn_vals,
         sh_dn_scale_mma=sh_dn_scale_mma,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
+        steer_gain_delta=steer_gain_delta,
         workspace=workspace,
         combined_out=combined_out,
         resid1=resid1,
@@ -1002,6 +1255,10 @@ def _fake_ds41_mxfp4_layer_megakernel(
     sh_gu_scale_mma,
     sh_dn_vals,
     sh_dn_scale_mma,
+    steer_scale,
+    steer_alpha,
+    steer_dir,
+    steer_gain_delta,
     workspace,
     combined_out,
     resid1,
@@ -1053,6 +1310,10 @@ def _run_ds41_mxfp4_layer_post_norm(
     sh_gu_scale_mma: torch.Tensor,
     sh_dn_vals: torch.Tensor,
     sh_dn_scale_mma: torch.Tensor,
+    steer_scale: torch.Tensor | None,
+    steer_alpha: torch.Tensor | None,
+    steer_dir: torch.Tensor | None,
+    steer_gain_delta: torch.Tensor | None,
     workspace: torch.Tensor,
     pm_next_norm: torch.Tensor,
     combined_out: torch.Tensor,
@@ -1094,6 +1355,10 @@ def _run_ds41_mxfp4_layer_post_norm(
         sh_gu_scale_mma=sh_gu_scale_mma,
         sh_dn_vals=sh_dn_vals,
         sh_dn_scale_mma=sh_dn_scale_mma,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
+        steer_gain_delta=steer_gain_delta,
         workspace=workspace,
         combined_out=combined_out,
         resid1=resid1,
@@ -1138,6 +1403,10 @@ def _fake_ds41_mxfp4_layer_post_norm(
     sh_gu_scale_mma,
     sh_dn_vals,
     sh_dn_scale_mma,
+    steer_scale,
+    steer_alpha,
+    steer_dir,
+    steer_gain_delta,
     workspace,
     pm_next_norm,
     combined_out,
@@ -1196,6 +1465,10 @@ def _run_ds41_mxfp4_layer_post_norm_mxfp8(
     sh_gu_scale_mma: torch.Tensor,
     sh_dn_vals: torch.Tensor,
     sh_dn_scale_mma: torch.Tensor,
+    steer_scale: torch.Tensor | None,
+    steer_alpha: torch.Tensor | None,
+    steer_dir: torch.Tensor | None,
+    steer_gain_delta: torch.Tensor | None,
     workspace: torch.Tensor,
     pm_next_norm: torch.Tensor,
     combined_out: torch.Tensor,
@@ -1239,6 +1512,10 @@ def _run_ds41_mxfp4_layer_post_norm_mxfp8(
         sh_gu_scale_mma=sh_gu_scale_mma,
         sh_dn_vals=sh_dn_vals,
         sh_dn_scale_mma=sh_dn_scale_mma,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
+        steer_gain_delta=steer_gain_delta,
         workspace=workspace,
         combined_out=combined_out,
         resid1=resid1,
@@ -1283,6 +1560,10 @@ def _fake_ds41_mxfp4_layer_post_norm_mxfp8(
     sh_gu_scale_mma,
     sh_dn_vals,
     sh_dn_scale_mma,
+    steer_scale,
+    steer_alpha,
+    steer_dir,
+    steer_gain_delta,
     workspace,
     pm_next_norm,
     combined_out,
@@ -1366,6 +1647,12 @@ class PreparedDS41FullLayerMegakernel:
     persistent CuTe DSL launch (zero raw ``.cu`` extensions).
     """
 
+    weight_pack: str = "standard"
+    steer_enabled: bool = False
+    steer_alpha: torch.Tensor | None = None
+    steer_dir: torch.Tensor | None = None
+    steer_gain_delta: torch.Tensor | None = None
+
     @staticmethod
     def fits(
         source: torch.Tensor,
@@ -1379,9 +1666,27 @@ class PreparedDS41FullLayerMegakernel:
         allreduce_peer_ptrs=None,
         enabled: bool = True,
         max_rows: int = LAYER_MAX_ROWS,
+        steering=None,
     ) -> bool:
         if not enabled or not _HAS_PERSISTENT_MOE:
             return False
+        if steering is not None:
+            tokens = int(source.shape[0]) if source.ndim >= 1 else 0
+            if not w4a8_layer_megakernel_supports_steering():
+                return _reject(
+                    source.device,
+                    tokens,
+                    "b12x W4A8 persistent layer megakernel does not support inline steering",
+                    tag="DS41-LAYER-MEGA",
+                )
+            steer_ok, steer_reason = _validate_steering_tensors(
+                steering,
+                hidden=int(source.shape[1]) if source.ndim == 2 else PERSISTENT_FFN_HIDDEN,
+                device=source.device,
+                require_gain_delta=True,
+            )
+            if not steer_ok:
+                return _reject(source.device, tokens, steer_reason, tag="DS41-LAYER-MEGA")
         if int(world_size) not in PUSH_V2_SUPPORTED_WORLD_SIZES:
             return _reject(source.device, int(source.shape[0]), f"unsupported world_size={world_size}", tag="DS41-LAYER-MEGA")
         if int(world_size) > 1 and allreduce_peer_ptrs is None:
@@ -1443,6 +1748,7 @@ class PreparedDS41FullLayerMegakernel:
         hc_eps: float = 1e-6,
         score_func: str = "sqrtsoftplus",
         use_pdl: bool = True,
+        steering=None,
     ):
         self.device = source.device
         self.tokens = int(source.shape[0])
@@ -1458,6 +1764,27 @@ class PreparedDS41FullLayerMegakernel:
         self.has_image_mask = bool(has_image_mask)
         self.has_valid_tokens = bool(has_valid_tokens)
         self.use_pdl = bool(use_pdl)
+        self.steer_enabled = steering is not None
+        if self.steer_enabled:
+            if not w4a8_layer_megakernel_supports_steering():
+                raise ValueError(
+                    "b12x W4A8 persistent layer megakernel does not support inline steering"
+                )
+            steer_ok, steer_reason = _validate_steering_tensors(
+                steering,
+                hidden=self.hidden,
+                device=self.device,
+                require_gain_delta=True,
+            )
+            if not steer_ok:
+                raise ValueError(steer_reason)
+            self.steer_alpha = steering.alpha_tensor
+            self.steer_dir = steering.direction
+            self.steer_gain_delta = steering.attention_gain_delta
+        else:
+            self.steer_alpha = None
+            self.steer_dir = None
+            self.steer_gain_delta = None
 
         expert_weights = layer_weights.experts
         self.experts = int(expert_weights.router.shape[0])
@@ -1537,6 +1864,9 @@ class PreparedDS41FullLayerMegakernel:
             self.sh_gu_scale_mma,
             self.sh_dn_vals,
             self.sh_dn_scale_mma,
+            self.steer_alpha,
+            self.steer_dir,
+            self.steer_gain_delta,
         ):
             if t is not None:
                 record_numeric_tensor(t)
@@ -1578,6 +1908,7 @@ class PreparedDS41FullLayerMegakernel:
             self.world_size,
             self.csf_inline,
             self.weight_pack,
+            self.steer_enabled,
         )
         if int(self.device.index or 0) == 0 and act_key not in _LOGGED_ACTIVATIONS:
             _LOGGED_ACTIVATIONS.add(act_key)
@@ -1585,12 +1916,13 @@ class PreparedDS41FullLayerMegakernel:
                 f"[DS41-LAYER-MEGA] Activated native CuTe persistent FULL-LAYER megakernel: "
                 f"M={self.tokens} (regime={self.max_rows}) N={self.intermediate} oa={self.oa} "
                 f"TP={self.world_size} E={self.experts} K={self.top_k} csf_inline={self.csf_inline} "
-                f"weight_pack={self.weight_pack}",
+                f"weight_pack={self.weight_pack} steer={self.steer_enabled}",
                 flush=True,
             )
 
     def _compile(self, *, fuse_post_mhc: bool | None = None):
         eff_fuse = self.fuse_post_mhc if fuse_post_mhc is None else bool(fuse_post_mhc)
+        steer_kwargs = {"steer_enabled": True} if self.steer_enabled else {}
         return compile_w4a8_persistent_layer(
             mode="full_tail",
             num_experts=self.experts,
@@ -1608,6 +1940,7 @@ class PreparedDS41FullLayerMegakernel:
             inbox_max_rows=LAYER_MAX_ROWS if self.world_size > 1 else self.max_rows,
             **_weight_pack_kwargs(compile_w4a8_persistent_layer, self.weight_pack),
             device=int(self.device.index or 0),
+            **steer_kwargs,
         )
 
     def _finalize(self):
@@ -1617,6 +1950,7 @@ class PreparedDS41FullLayerMegakernel:
         load_programs(compiled)
         self._compiled = compiled
         self._compiled_fuse_post_mhc = bool(self.fuse_post_mhc)
+        self._compiled_steer_enabled = bool(self.steer_enabled)
 
     def allocate_pool_workspace(self, device: torch.device) -> torch.Tensor:
         """Allocate a forward-local layer workspace in ``pool0`` and zero it via cudaMemsetAsync."""
@@ -1629,14 +1963,50 @@ class PreparedDS41FullLayerMegakernel:
         return self
 
     def _launch(self, **kwargs) -> None:
+        steer_scale = kwargs.get("steer_scale")
+        steer_alpha = kwargs.get("steer_alpha")
+        steer_dir = kwargs.get("steer_dir")
+        steer_gain_delta = kwargs.get("steer_gain_delta")
+        if self.steer_enabled:
+            if (
+                steer_scale is None
+                or steer_alpha is None
+                or steer_dir is None
+                or steer_gain_delta is None
+            ):
+                raise ValueError(
+                    "steering-enabled W4A8 persistent layer megakernel launch requires "
+                    "steer_scale, steer_alpha, steer_dir, and steer_gain_delta"
+                )
+        elif any(
+            t is not None
+            for t in (steer_scale, steer_alpha, steer_dir, steer_gain_delta)
+        ):
+            raise ValueError(
+                "unsteered W4A8 persistent layer megakernel launch does not accept steering tensors"
+            )
         pm_next_resid = kwargs.get("pm_next_resid")
         pm_next_norm_out = kwargs.get("pm_next_norm_out")
         want_fuse = pm_next_resid is not None or pm_next_norm_out is not None
         compiled = (
             self._compiled
-            if (self._compiled is not None and getattr(self, "_compiled_fuse_post_mhc", False) == want_fuse)
+            if (
+                self._compiled is not None
+                and getattr(self, "_compiled_fuse_post_mhc", False) == want_fuse
+                and getattr(self, "_compiled_steer_enabled", False) == self.steer_enabled
+            )
             else None
         )
+        steer_kwargs: dict[str, object] = {}
+        if self.steer_enabled:
+            from .weights import _accepts_explicit_kwarg
+
+            steer_kwargs["steer_scale"] = steer_scale
+            steer_kwargs["steer_alpha"] = steer_alpha
+            steer_kwargs["steer_dir"] = steer_dir
+            steer_kwargs["steer_gain_delta"] = steer_gain_delta
+            if _accepts_explicit_kwarg(launch_w4a8_persistent_layer, "steer_enabled"):
+                steer_kwargs["steer_enabled"] = True
         launch_w4a8_persistent_layer(
             mode="full_tail",
             w_router=kwargs["w_router"],
@@ -1699,6 +2069,7 @@ class PreparedDS41FullLayerMegakernel:
             inbox_max_rows=LAYER_MAX_ROWS if self.world_size > 1 else self.max_rows,
             **_weight_pack_kwargs(launch_w4a8_persistent_layer, self.weight_pack),
             compiled=compiled,
+            **steer_kwargs,
         )
 
     def run_post_norm(
@@ -1726,11 +2097,25 @@ class PreparedDS41FullLayerMegakernel:
         workspace: torch.Tensor | None = None,
     ):
         """Run full-layer tail + fused Post-FFN mHC + next-layer Pre-Attn RMSNorm (+ optional MXFP8 quant)."""
-        if token_scale is not None:
-            raise ValueError("W4A8 persistent layer megakernel does not support non-None token_scale")
-        o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
+        steer_scale = _prepare_steer_scale(
+            token_scale,
+            tokens=m,
+            device=dev,
+            steer_enabled=self.steer_enabled,
+            label="W4A8 persistent layer megakernel",
+        )
+        steer_alpha = self.steer_alpha if self.steer_enabled else None
+        steer_dir = self.steer_dir if self.steer_enabled else None
+        steer_gain_delta = self.steer_gain_delta if self.steer_enabled else None
+        if self.steer_enabled and (
+            steer_alpha is None or steer_dir is None or steer_gain_delta is None
+        ):
+            raise ValueError(
+                "steering-enabled W4A8 persistent layer megakernel is missing bound steering tensors"
+            )
+        o_attn = attended.reshape(attended.shape[0], -1)
         ws = self.workspace if workspace is None else workspace
         if ws is None:
             ws = self.allocate_pool_workspace(dev)
@@ -1788,6 +2173,10 @@ class PreparedDS41FullLayerMegakernel:
                 self.sh_gu_scale_mma,
                 self.sh_dn_vals,
                 self.sh_dn_scale_mma,
+                steer_scale,
+                steer_alpha,
+                steer_dir,
+                steer_gain_delta,
                 ws,
                 next_norm,
                 combined_out,
@@ -1832,6 +2221,10 @@ class PreparedDS41FullLayerMegakernel:
                 self.sh_gu_scale_mma,
                 self.sh_dn_vals,
                 self.sh_dn_scale_mma,
+                steer_scale,
+                steer_alpha,
+                steer_dir,
+                steer_gain_delta,
                 ws,
                 next_norm,
                 combined_out,
@@ -1864,11 +2257,25 @@ class PreparedDS41FullLayerMegakernel:
         token_scale=None,
         workspace: torch.Tensor | None = None,
     ):
-        if token_scale is not None:
-            raise ValueError("W4A8 persistent layer megakernel does not support non-None token_scale")
-        o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
+        steer_scale = _prepare_steer_scale(
+            token_scale,
+            tokens=m,
+            device=dev,
+            steer_enabled=self.steer_enabled,
+            label="W4A8 persistent layer megakernel",
+        )
+        steer_alpha = self.steer_alpha if self.steer_enabled else None
+        steer_dir = self.steer_dir if self.steer_enabled else None
+        steer_gain_delta = self.steer_gain_delta if self.steer_enabled else None
+        if self.steer_enabled and (
+            steer_alpha is None or steer_dir is None or steer_gain_delta is None
+        ):
+            raise ValueError(
+                "steering-enabled W4A8 persistent layer megakernel is missing bound steering tensors"
+            )
+        o_attn = attended.reshape(attended.shape[0], -1)
         ws = self.workspace if workspace is None else workspace
         if ws is None:
             ws = self.allocate_pool_workspace(dev)
@@ -1913,6 +2320,10 @@ class PreparedDS41FullLayerMegakernel:
             self.sh_gu_scale_mma,
             self.sh_dn_vals,
             self.sh_dn_scale_mma,
+            steer_scale,
+            steer_alpha,
+            steer_dir,
+            steer_gain_delta,
             ws,
             combined_out,
             resid1,

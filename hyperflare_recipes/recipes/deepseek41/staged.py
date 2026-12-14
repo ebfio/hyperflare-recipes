@@ -950,6 +950,7 @@ def _cute_megakernel_sig(layer) -> tuple:
         getattr(mega, "score_func", "sqrtsoftplus"),
         bool(getattr(mega, "use_pdl", True)),
         str(getattr(mega, "weight_pack", "standard")),
+        bool(getattr(mega, "steer_enabled", False)),
         int(getattr(mega, "p8_scratch_nbytes", 0)),
         bool(getattr(mega, "_p8_supports_prepacked", True)),
     )
