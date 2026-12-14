@@ -3221,6 +3221,104 @@ def _roce_split_mhc_max_tokens(compile_fn=None) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_cute_megakernel_selection(
+    *,
+    decode_pol,
+    mode: str,
+    tokens: int,
+    boundary,
+    row_shard_dma: bool,
+    row_shard_roce: bool,
+    pipelined_ffn: bool,
+    steering,
+    source: torch.Tensor,
+    weights,
+    top_k: int,
+    score_func: str,
+    renormalize: bool,
+    swiglu_limit: float | None,
+    world_size: int,
+    push_v2_peer_ptrs,
+) -> tuple[bool, bool, bool]:
+    """Select ``(full_layer, trellismx_layer, ffn_only)`` CuTe megakernel mode for one layer.
+
+    Unsteered layers always use ``steer_enabled=False``. Steered layers enable
+    inline-steered W4A8 megakernels only when the installed ``b12x`` backend
+    exposes ``steer_enabled`` support; TrellisMX stays fail-closed
+    (``steering is None``) until it gains its own steering hook.
+    """
+    mega_max_rows = int(decode_pol.cute_megakernel_max_rows)
+    mega_prefill_ok = bool(
+        mode == "prefill"
+        and boundary is None
+        and tokens <= mega_max_rows
+    )
+    mega_enabled = bool(
+        decode_pol.use_cute_megakernel
+        and (
+            decode_pol.cute_megakernel_draft
+            if mode == "draft"
+            else (mode in ("decode", "verify") or mega_prefill_ok)
+        )
+        and not (row_shard_dma or row_shard_roce or pipelined_ffn)
+    )
+    fits_full_layer = (
+        mega_enabled
+        and bool(decode_pol.cute_megakernel_full_layer)
+        and boundary is None
+        and PreparedDS41FullLayerMegakernel.fits(
+            source,
+            weights,
+            top_k=top_k,
+            score_func=score_func,
+            renormalize=renormalize,
+            swiglu_limit=swiglu_limit,
+            world_size=world_size,
+            allreduce_peer_ptrs=push_v2_peer_ptrs,
+            enabled=True,
+            max_rows=mega_max_rows,
+            steering=steering,
+        )
+    )
+    fits_trellis_layer = (
+        mega_enabled
+        and steering is None
+        and not fits_full_layer
+        and bool(decode_pol.cute_megakernel_full_layer)
+        and boundary is None
+        and mode != "draft"
+        and PreparedDS41TrellisMXLayerMegakernel.fits(
+            source,
+            weights,
+            top_k=top_k,
+            score_func=score_func,
+            renormalize=renormalize,
+            swiglu_limit=swiglu_limit,
+            world_size=world_size,
+            allreduce_peer_ptrs=push_v2_peer_ptrs,
+            enabled=True,
+            max_rows=mega_max_rows,
+        )
+    )
+    fits_ffn = (
+        mega_enabled
+        and not fits_full_layer
+        and not fits_trellis_layer
+        and PreparedDS41Mxfp4Megakernel.fits(
+            source,
+            weights.experts,
+            top_k=top_k,
+            score_func=score_func,
+            renormalize=renormalize,
+            swiglu_limit=swiglu_limit,
+            enabled=True,
+            max_rows=mega_max_rows,
+            steering=steering,
+        )
+    )
+    return fits_full_layer, fits_trellis_layer, fits_ffn
+
+
 class PreparedLayer:
     hot_map = None
     cute_megakernel = None
@@ -3621,72 +3719,23 @@ class PreparedLayer:
         self.defer_mlp_reduce = False
         self.fused_mhc_runtime = None
         self.attn_hc_emit_mxfp8 = False
-        _mega_max_rows = int(decode_pol.cute_megakernel_max_rows)
-        _mega_prefill_ok = bool(
-            mode == "prefill"
-            and boundary is None
-            and tokens <= _mega_max_rows
-        )
-        _mega_enabled = bool(
-            decode_pol.use_cute_megakernel
-            and (
-                decode_pol.cute_megakernel_draft
-                if mode == "draft"
-                else (mode in ("decode", "verify") or _mega_prefill_ok)
-            )
-            and not (self.row_shard_dma or self.row_shard_roce or self.pipelined_ffn)
-            and steering is None
-        )
-        _mega_fits_full_layer = (
-            _mega_enabled
-            and bool(decode_pol.cute_megakernel_full_layer)
-            and boundary is None
-            and PreparedDS41FullLayerMegakernel.fits(
-                s.ffn_hc.normalized,
-                weights,
-                top_k=s.router.ids.shape[1],
-                score_func=text["scoring_func"],
-                renormalize=text["norm_topk_prob"],
-                swiglu_limit=text["swiglu_limit"],
-                world_size=shard.world_size,
-                allreduce_peer_ptrs=push_v2_peer_ptrs,
-                enabled=True,
-                max_rows=_mega_max_rows,
-            )
-        )
-        _mega_fits_trellis_layer = (
-            _mega_enabled
-            and not _mega_fits_full_layer
-            and bool(decode_pol.cute_megakernel_full_layer)
-            and boundary is None
-            and mode != "draft"
-            and PreparedDS41TrellisMXLayerMegakernel.fits(
-                s.ffn_hc.normalized,
-                weights,
-                top_k=s.router.ids.shape[1],
-                score_func=text["scoring_func"],
-                renormalize=text["norm_topk_prob"],
-                swiglu_limit=text["swiglu_limit"],
-                world_size=shard.world_size,
-                allreduce_peer_ptrs=push_v2_peer_ptrs,
-                enabled=True,
-                max_rows=_mega_max_rows,
-            )
-        )
-        _mega_fits_ffn = (
-            _mega_enabled
-            and not _mega_fits_full_layer
-            and not _mega_fits_trellis_layer
-            and PreparedDS41Mxfp4Megakernel.fits(
-                s.ffn_hc.normalized,
-                weights.experts,
-                top_k=s.router.ids.shape[1],
-                score_func=text["scoring_func"],
-                renormalize=text["norm_topk_prob"],
-                swiglu_limit=text["swiglu_limit"],
-                enabled=True,
-                max_rows=_mega_max_rows,
-            )
+        _mega_fits_full_layer, _mega_fits_trellis_layer, _mega_fits_ffn = _resolve_cute_megakernel_selection(
+            decode_pol=decode_pol,
+            mode=mode,
+            tokens=tokens,
+            boundary=boundary,
+            row_shard_dma=self.row_shard_dma,
+            row_shard_roce=self.row_shard_roce,
+            pipelined_ffn=self.pipelined_ffn,
+            steering=steering,
+            source=s.ffn_hc.normalized,
+            weights=weights,
+            top_k=s.router.ids.shape[1],
+            score_func=text["scoring_func"],
+            renormalize=text["norm_topk_prob"],
+            swiglu_limit=text["swiglu_limit"],
+            world_size=shard.world_size,
+            push_v2_peer_ptrs=push_v2_peer_ptrs,
         )
         self.attn_fused_mhc_deferred_mega = False
         self.cute_megakernel = None
@@ -5354,6 +5403,7 @@ class PreparedLayer:
                     hc_eps=text["hc_eps"],
                     score_func=text["scoring_func"],
                     use_pdl=True,
+                    steering=steering,
                 )
                 self.cute_megakernel_full_layer = True
                 self.ffn_hc = None
@@ -5452,6 +5502,7 @@ class PreparedLayer:
                         has_valid_tokens=self.has_valid_tokens,
                         score_func=text["scoring_func"],
                         use_pdl=True,
+                        steering=steering,
                     )
                 else:
                     self.router_projection = UnquantizedProjection(
@@ -10021,10 +10072,10 @@ class PreparedLayer:
 
         # Native b12x CuTe DSL full-layer persistent megakernel (invRoPE + wo_a/wo_b + Push-v2 AR + mHC + MoE + Shared).
         if getattr(self, "cute_megakernel", None) is not None and getattr(self, "cute_megakernel_full_layer", False):
-            if steering is not None:
+            if steering is not None and not getattr(self.cute_megakernel, "steer_enabled", False):
                 raise ValueError(
-                    "full-layer persistent megakernel fuses attention and routed+shared FFN and does not support "
-                    "external steering"
+                    "full-layer persistent megakernel does not support active steering when steer_enabled=False "
+                    "(token_scale rejected)"
                 )
             if self.has_image_mask and image_mask is None:
                 image_mask = metadata.token_ids >= 129280
@@ -10270,10 +10321,10 @@ class PreparedLayer:
 
         # Native b12x CuTe DSL FFN-only persistent megakernel (M=1..96, TP=3/TP=4, dense+CSF).
         if getattr(self, "cute_megakernel", None) is not None and not getattr(self, "cute_megakernel_full_layer", False):
-            if steering is not None:
+            if steering is not None and not getattr(self.cute_megakernel, "steer_enabled", False):
                 raise ValueError(
-                    "FFN-only persistent megakernel returns combined routed+shared output and does not support "
-                    "external shared-expert steering"
+                    "FFN-only persistent megakernel does not support active steering when steer_enabled=False "
+                    "(token_scale rejected)"
                 )
             mlp_deps = ()
             if split_mhc and pending_ffn_hc is None:
@@ -10284,6 +10335,7 @@ class PreparedLayer:
                 image_mask=image_mask,
                 num_valid_tokens=metadata.live_counts[:1] if getattr(self, "has_valid_tokens", False) else None,
                 positions=getattr(indices, "position", None),
+                token_scale=token_scale if steering is not None else None,
             )
             if getattr(self, "defer_mlp_reduce", False) and pending_ffn_hc is not None:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, partial)
