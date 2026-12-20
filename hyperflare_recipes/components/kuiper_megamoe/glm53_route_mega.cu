@@ -21,10 +21,10 @@
 //      packed E2M1x2 + R128c4 E4M3 scales directly matching sm100_glm53_nvfp4_mega.cuh.
 //   3. Dynamic tier indirection (NEVER static compile-time splits):
 //      - Direct mode (default): reads live device arrays expert_to_slot[256] and slot_tier[256]
-//        (0 = HBM, 1 = RTX, 2 = GRACE, -1 = disabled).
+//        (0 = HBM, 2 = GRACE, -1 = disabled).
 //      - Live sm103_expert_mover RCU mode (F_DYNAMIC_MOVER): token block 0 executes Dekker half 1
 //        (atom.acq_rel.gpu.global.add.u32 [layer_epoch], 1; fence.sc.gpu;), snapshots live_slot_map
-//        + global_to_r0_map + tier2_map into scratch, and offloads compact int16 routes[T*8] into
+//        + global_to_r0_map into scratch, and offloads compact int16 routes[T*8] into
 //        MoverQueueHeader::predict_ring so the 8-SM persistent mover keeps adapting with zero extra
 //        launches (Dekker exit is performed by the last CTA completing GEMM inside MegaMoE).
 //      - Packed dual-tier warp prefix sum (nt_hbm | (nt_grace << 16)) partitions ALL active HBM tiles
@@ -65,7 +65,6 @@ constexpr uint32_t FULL = 0xffffffffu;
 
 // Tier codes in slot_tier[E]
 constexpr int32_t TIER_HBM = 0;
-constexpr int32_t TIER_RTX = 1;
 constexpr int32_t TIER_GRACE = 2;
 
 // RouteArgs.flags bits
@@ -73,7 +72,7 @@ enum : uint32_t {
     F_MEGA = 1u << 1,             // build two-part MegaMoE task table + quantize + launch_dependents
     F_DYNAMIC_MOVER = 1u << 4,    // Dekker RCU enter + snapshot live_slot_map + predict_ring offload
     F_COUNT = 1u << 5,            // accumulate per-expert route counts into acc[256]
-    F_TRAP_ON_TIMEOUT = 1u << 6,  // trap on wait timeout after setting error_flag (default: clean exit)
+    F_TRAP_ON_TIMEOUT = 1u << 6,  // trap on wait timeout after setting error_flag (default in production)
 };
 
 // Error bits written to RouteArgs.error_flag on timeout/fault
@@ -87,9 +86,10 @@ constexpr uint32_t OFF_RDONE = 0u;                                              
 constexpr uint32_t OFF_SDONE = 128u;                                             // 128 B line
 constexpr uint32_t OFF_RCU_DONE = 256u;                                          // 128 B line
 constexpr uint32_t OFF_DONE_CTAS = 384u;                                         // 128 B line (grid-exit reset counter)
-constexpr uint32_t OFF_ERR = 512u;                                               // 128 B line
-constexpr uint32_t OFF_TIER = 640u;                                              // int32_t[256] = 1024 B (RCU snapshot)
-constexpr uint32_t OFF_SLOT = 1664u;                                             // int32_t[256] = 1024 B (RCU snapshot)
+constexpr uint32_t OFF_ABORT = 512u;                                             // 128 B line (per-launch error abort flag)
+constexpr uint32_t OFF_ERR = 640u;                                               // 128 B line
+constexpr uint32_t OFF_TIER = 768u;                                              // int32_t[256] = 1024 B (RCU snapshot)
+constexpr uint32_t OFF_SLOT = 1792u;                                             // int32_t[256] = 1024 B (RCU snapshot)
 constexpr uint32_t OFF_PART = 3072u;                                             // fp32 [64][256][8] = 524288 B
 constexpr uint32_t OFF_SID = OFF_PART + MAXT * E * 8u * 4u;                      // int32_t [512] = 2048 B
 constexpr uint32_t OFF_STAMP = OFF_SID + MAXT * TOPK * 4u;                       // int64_t [64] = 512 B
@@ -117,7 +117,7 @@ struct MegaOut {
     uint8_t* qsca;            // [MAX_TILES, H / 64, 512] uint8 R128c4 E4M3 scales
     float* slot_gammas;       // [MAXT * TOPK] FP32 routing weight per (token, slot)
     int32_t* row_pick;        // [MAX_TILES * MT] (token * TOPK + slot) per layout row
-    int32_t* src2dst;         // [MAXT * TOPK] layout row of (token, slot), or -1 if RTX / padded
+    int32_t* src2dst;         // [MAXT * TOPK] layout row of (token, slot), or -1 if padded / disabled
     int32_t* tile_expert;     // [MAX_TILES] live HBM slot (tiles < nh) or live Grace slot (tiles >= nh)
     int32_t* tile_end;        // [MAX_TILES] end row (tile * MT + valid_rows)
     int32_t* num_tiles;       // [2] {nh, ng}
@@ -125,6 +125,7 @@ struct MegaOut {
     uint64_t* tile_words;     // [2 * MAX_TILES] completion bitmasks
     unsigned long long* acc;  // [E] optional route hit counters, or null
 };
+static_assert(sizeof(MegaOut) == 88, "MegaOut ABI size mismatch");
 
 struct RouteArgs {
     // Model inputs & router parameters
@@ -137,18 +138,13 @@ struct RouteArgs {
 
     // Direct dynamic tier indirection (used when (flags & F_DYNAMIC_MOVER) == 0)
     const int32_t* expert_to_slot;    // [E] live local slot in its assigned tier
-    const int32_t* slot_tier;         // [E] 0=HBM, 1=RTX, 2=GRACE, -1=disabled
+    const int32_t* slot_tier;         // [E] 0=HBM, 2=GRACE, -1=disabled
 
     // Live sm103_expert_mover RCU indirection (used when (flags & F_DYNAMIC_MOVER) != 0)
     const int32_t* global_to_r0_map;  // [E] Rank-0 local expert index [0, num_r0_experts) or -1
     const int32_t* live_slot_map;     // [num_r0_experts] >=0 HBM slot, -1 Grace C2C slot r0
-    const int32_t* tier2_map;         // [E] Rank-1 RTX local slot [0, nb) or -1
     uint32_t* layer_epoch;            // [1] Dekker RCU epoch (even -> odd here; odd -> even in MegaMoE)
     uint8_t* mover_queue_hdr;         // MoverQueueHeader* for predict_ring offload (nullable)
-
-    // Optional standalone non-peer RTX outputs (used when non-null)
-    int32_t* idsb;                    // [T * TOPK] local RTX slot or -1
-    float* gamb;                      // [T * TOPK] FP32 routing weight or 0
 
     // Safety / diagnostics
     uint32_t* error_flag;             // [1] MappedHost/device fault bitmask (nullable)
@@ -165,6 +161,7 @@ struct RouteArgs {
     float route_scale;                // GLM-5.3 routed_scaling_factor (e.g. 2.5f)
     uint32_t flags;                   // F_* bitmask
 };
+static_assert(sizeof(RouteArgs) == 224, "RouteArgs ABI size mismatch");
 
 #if defined(__CUDACC__)
 
@@ -216,6 +213,9 @@ __device__ __forceinline__ uint2 ldcg2(const void* p) {
 
 __device__ __forceinline__ void record_error(const RouteArgs& a, uint32_t bits) {
     *(volatile uint32_t*)(a.scratch + OFF_ERR) = bits;
+    asm volatile("st.release.gpu.global.u32 [%0], %1;"
+                 :: "l"(reinterpret_cast<uint32_t*>(a.scratch + OFF_ABORT)), "r"(1u)
+                 : "memory");
     if (a.error_flag != nullptr) {
         asm volatile("red.release.sys.global.or.b32 [%0], %1;"
                      :: "l"(a.error_flag), "r"(bits)
@@ -240,40 +240,6 @@ __device__ __noinline__ bool wait_word(const RouteArgs& a, uint32_t off, uint32_
         }
     }
     return true;
-}
-
-// Reset downstream MegaMoE metadata (or close standalone RCU epoch) on any post-RCU-enter
-// error exit in token block 0 so the immediately following launch_mega executes 0 GEMM tiles,
-// writes deterministic zero/shared_out to y, and closes layer_epoch odd -> even exactly once.
-__device__ __forceinline__ void cleanup_on_error(const RouteArgs& a, bool first, bool mega, bool dyn_mover) {
-    if (!first) return;
-    const int t = threadIdx.x;
-    if (mega) {
-        if (t == 0 && a.m.num_tiles != nullptr) {
-            a.m.num_tiles[0] = 0;
-            a.m.num_tiles[1] = 0;
-        }
-        if (a.m.task_counts != nullptr && t < 192) {
-            a.m.task_counts[t] = 0u;
-        }
-        if (a.m.src2dst != nullptr) {
-            for (int i = t; i < a.T * TOPK; i += THREADS) {
-                a.m.src2dst[i] = -1;
-            }
-        }
-        __syncthreads();
-        __threadfence();
-    } else if (dyn_mover && a.layer_epoch != nullptr) {
-        if (t == 0) {
-            asm volatile("fence.acq_rel.gpu;" ::: "memory");
-            uint32_t old_ep = 0u;
-            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
-                         : "=r"(old_ep)
-                         : "l"(a.layer_epoch)
-                         : "memory");
-        }
-        __syncthreads();
-    }
 }
 
 __device__ __forceinline__ void mma_bf16(
@@ -411,8 +377,8 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
     uint32_t* s_ok = reinterpret_cast<uint32_t*>(dsts + TOPK);         // [1] wait status
 
     // Read static inputs and initialize SMEM before PDL wait.
-    // Barrier counters (OFF_RDONE, OFF_SDONE, OFF_RCU_DONE, OFF_DONE_CTAS) are reset to 0 by the
-    // last exiting CTA of the previous launch and read strictly after pdl_wait().
+    // Barrier/abort counters (OFF_RDONE, OFF_SDONE, OFF_RCU_DONE, OFF_ABORT, OFF_DONE_CTAS) are
+    // reset to 0 by the last exiting CTA of the previous launch and read strictly after pdl_wait().
     const float bias = (a.bias != nullptr) ? a.bias[t] : 0.0f;
     mask[t] = 0ull;
     if (t == 0) *s_ok = 1u;
@@ -482,12 +448,6 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
                     tr = TIER_GRACE;
                     sl = r0_idx;
                 }
-            } else if (a.tier2_map != nullptr) {
-                const int32_t rtx_sl = a.tier2_map[t];
-                if (rtx_sl >= 0) {
-                    tr = TIER_RTX;
-                    sl = rtx_sl;
-                }
             }
             tier_s[t] = tr;
             slot_s[t] = sl;
@@ -512,11 +472,13 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
         if (ok && dyn_mover && !first) {
             ok = wait_word(a, OFF_RCU_DONE, 0u, 1u, kRouteErrRcuTimeout);
         }
+        if (ok && ldcg(a.scratch + OFF_ABORT) != 0u) {
+            ok = false;
+        }
         *s_ok = ok ? 1u : 0u;
     }
     __syncthreads();
     if (*s_ok == 0u) {
-        cleanup_on_error(a, first, mega, dyn_mover);
         return;
     }
 
@@ -585,12 +547,8 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
             tr_pick = tier_s[pos];
             sl_pick = slot_s[pos];
         }
-        const bool in_rtx = pick && !pad && (tr_pick == TIER_RTX) && (sl_pick >= 0);
 
         if (pick) {
-            if (a.idsb != nullptr) {
-                a.idsb[tok * TOPK + lane] = in_rtx ? sl_pick : -1;
-            }
             atomicExch(
                 reinterpret_cast<int*>(a.scratch + OFF_SID + (tok * TOPK + lane) * 4u),
                 pad ? -1 : pos);
@@ -610,23 +568,21 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
         if (pick && mega && a.m.slot_gammas != nullptr) {
             a.m.slot_gammas[tok * TOPK + lane] = wgt;
         }
-        if (pick && a.gamb != nullptr) {
-            a.gamb[tok * TOPK + lane] = in_rtx ? wgt : 0.0f;
-        }
         if (pick && !pad && (a.flags & F_COUNT) != 0u && a.m.acc != nullptr) {
             atomicAdd(a.m.acc + pos, 1ull);
         }
 
         // Wait for all token blocks to publish their Top-8 picks into OFF_SID.
-        if (lane == 0 && T > 1) {
-            if (!wait_word(a, OFF_SDONE, 0u, static_cast<uint32_t>(T), kRouteErrSdoneTimeout)) {
+        if (lane == 0) {
+            if (T > 1 && !wait_word(a, OFF_SDONE, 0u, static_cast<uint32_t>(T), kRouteErrSdoneTimeout)) {
+                *s_ok = 0u;
+            } else if (ldcg(a.scratch + OFF_ABORT) != 0u) {
                 *s_ok = 0u;
             }
         }
     }
     __syncthreads();
     if (*s_ok == 0u) {
-        cleanup_on_error(a, first, mega, dyn_mover);
         return;
     }
 
@@ -738,8 +694,14 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
     __syncthreads();
 
     if (nh + ng > MAX_TILES) {
-        if (first && t == 0) record_error(a, kRouteErrTileOverflow);
-        cleanup_on_error(a, first, mega, dyn_mover);
+        if (t == 0) record_error(a, kRouteErrTileOverflow);
+        return;
+    }
+    if (t == 0 && ldcg(a.scratch + OFF_ABORT) != 0u) {
+        *s_ok = 0u;
+    }
+    __syncthreads();
+    if (*s_ok == 0u) {
         return;
     }
 
@@ -822,10 +784,12 @@ glm53_route_mega_kernel(const kuiper_route::RouteArgs a) {
     }
 
     // Unified grid-exit epilogue reached by every CTA (normal and early-error paths, strictly after
-    // pdl_wait()): the final exiting CTA resets all four per-launch barrier counters to 0 before
-    // any subsequent launch can pass pdl_wait().
+    // pdl_wait()): once all NR + T CTAs have completed and fenced, the final exiting CTA performs
+    // deterministic error cleanup (if OFF_ABORT != 0) with zero concurrent writers and resets all
+    // per-launch barrier/abort counters to 0 before any subsequent launch can pass pdl_wait().
     __syncthreads();
     __threadfence();
+    __shared__ uint32_t s_last_state;  // 0 = not last, 1 = last (normal), 2 = last (aborted)
     if (threadIdx.x == 0) {
         uint32_t prev = 0u;
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
@@ -833,9 +797,46 @@ glm53_route_mega_kernel(const kuiper_route::RouteArgs a) {
                      : "l"(reinterpret_cast<uint32_t*>(a.scratch + kuiper_route::OFF_DONE_CTAS))
                      : "memory");
         if (prev + 1u == static_cast<uint32_t>(kuiper_route::NR + a.T)) {
+            const bool aborted = (kuiper_route::ldcg(a.scratch + kuiper_route::OFF_ABORT) != 0u);
+            s_last_state = aborted ? 2u : 1u;
+        } else {
+            s_last_state = 0u;
+        }
+    }
+    __syncthreads();
+    if (s_last_state != 0u) {
+        if (s_last_state == 2u) {
+            const int t = threadIdx.x;
+            if ((a.flags & kuiper_route::F_MEGA) != 0u) {
+                if (t == 0 && a.m.num_tiles != nullptr) {
+                    a.m.num_tiles[0] = 0;
+                    a.m.num_tiles[1] = 0;
+                }
+                if (a.m.task_counts != nullptr && t < 192) {
+                    a.m.task_counts[t] = 0u;
+                }
+                if (a.m.src2dst != nullptr) {
+                    for (int i = t; i < a.T * kuiper_route::TOPK; i += kuiper_route::THREADS) {
+                        a.m.src2dst[i] = -1;
+                    }
+                }
+            } else if ((a.flags & kuiper_route::F_DYNAMIC_MOVER) != 0u && a.layer_epoch != nullptr) {
+                if (t == 0) {
+                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                    uint32_t old_ep = 0u;
+                    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                 : "=r"(old_ep)
+                                 : "l"(a.layer_epoch)
+                                 : "memory");
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
             *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_RDONE) = 0u;
             *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_SDONE) = 0u;
             *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_RCU_DONE) = 0u;
+            *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_ABORT) = 0u;
             *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_DONE_CTAS) = 0u;
             __threadfence();
         }

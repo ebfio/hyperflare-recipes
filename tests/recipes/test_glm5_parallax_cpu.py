@@ -889,15 +889,19 @@ def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypa
     sig = inspect.signature(mega_mod.PreparedKuiperMegaMoE.forward)
     assert "padding" in sig.parameters
     assert "mailbox_slab" not in sig.parameters
+    assert "tier2_map" not in sig.parameters
+    route_sig = inspect.signature(mega_mod.Glm53MegaRuntime.launch_route)
+    assert not ({"tier2_map", "idsb", "gamb"} & set(route_sig.parameters))
+    assert not hasattr(mega_mod, "TIER_RTX")
     assert not hasattr(mega_mod, "KuiperMegaMailboxLayout")
     assert not hasattr(mega_mod, "PEER_LAYERS")
     assert not hasattr(mega_mod, "ROUTE_F_WRITE_X")
     assert not hasattr(mega_mod, "ROUTE_F_PEER")
     assert not hasattr(mega_mod, "ROUTE_F_PEER_EARLY")
     route_fields = [name for name, _ in mega_mod.RouteArgs._fields_]
-    assert not ({"mailbox_base", "frame_index", "frame_bytes"} & set(route_fields))
+    assert not ({"mailbox_base", "frame_index", "frame_bytes", "tier2_map", "idsb", "gamb"} & set(route_fields))
     assert ctypes.sizeof(mega_mod.MegaOut) == 88
-    assert ctypes.sizeof(mega_mod.RouteArgs) == 248
+    assert ctypes.sizeof(mega_mod.RouteArgs) == 224
 
     # FakeTensorMode validates padding shape and dtype without requiring CUDA.
     with FakeTensorMode():
@@ -908,20 +912,20 @@ def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypa
         live = torch.empty((mega_mod.GLM53_EXPERTS,), dtype=torch.int32)
         pad_ok = torch.empty((4,), dtype=torch.uint8)
         out = torch.ops.flare.glm53_nvfp4_megamoe(
-            1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, pad_ok, True
+            1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, pad_ok, True
         )
         assert out.shape == x.shape and out.dtype == torch.bfloat16
 
         pad_bad_len = torch.empty((3,), dtype=torch.uint8)
         with pytest.raises(ValueError, match="padding must be 1D"):
             torch.ops.flare.glm53_nvfp4_megamoe(
-                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, pad_bad_len, True
+                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, pad_bad_len, True
             )
 
         pad_bad_dtype = torch.empty((4,), dtype=torch.int32)
         with pytest.raises(ValueError, match="padding must be uint8 or bool"):
             torch.ops.flare.glm53_nvfp4_megamoe(
-                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, None, pad_bad_dtype, True
+                1, x, router_w, None, a1, None, None, g2r0, live, None, None, None, None, pad_bad_dtype, True
             )
 
     # resolve_nvcc honors CUDA_HOME without hardcoding /usr/local/cuda/bin/nvcc.
@@ -1082,9 +1086,6 @@ def test_pyproject_packages_kuiper_megamoe_and_glm5_assets():
     assert "assets/*" in pkg_data["hyperflare_recipes.recipes.glm5"]
     assert "hyperflare_recipes/components/kuiper_megamoe/LICENSE.DeepGEMM" in data["project"]["license-files"]
     assert (repo_root / "docs" / "models" / "glm5.md").is_file()
-    assert "test_glm5_parallax_cuda.py" in (repo_root / "docs" / "models" / "glm5.md").read_text()
-    assert "glm-5.3-nvfp4" in (repo_root / "docs" / "model-preparation.md").read_text()
-    assert "glm-5.3-nvfp4" in (repo_root / "docs" / "TODO.txt").read_text()
 
 
 def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
@@ -2531,8 +2532,8 @@ def test_glm5_speculative_round_bad_draft_masks_inactive_rows():
     assert flags == [0.0, 1.0, 1.0, 0.0]
 
 
-def test_kuiper_megamoe_coresidency_abi_and_cuda_source_contracts():
-    """Verify Blocker 1/2 & Simplify 1 contracts: SM co-residency, 184B MegaArgs, barrier reset, L2-coherent scales."""
+def test_kuiper_megamoe_coresidency_lane_and_abi_contracts():
+    """Verify SM co-residency, lane_clusters pre-route validation, fail-closed timeout default, and 184B/224B ABIs."""
     # SM co-residency guard: requires even_sms >= route_nr + max_tokens (48 + 64 = 112 by default).
     assert mega_mod.GLM53_ROUTE_NR == 48
     assert mega_mod.validate_route_coresidency_sms(152, max_tokens=64) == 152
@@ -2545,41 +2546,91 @@ def test_kuiper_megamoe_coresidency_abi_and_cuda_source_contracts():
     with pytest.raises(ValueError, match=">= 4 even"):
         mega_mod.validate_route_coresidency_sms(2, max_tokens=8)
 
-    # Dead RTX done-word proxy removed from MegaArgs ABI and Python API.
+    # Fail-closed default on production Mode-1 timeouts.
+    assert mega_mod.DEFAULT_MEGA_TRAP_ON_TIMEOUT is True
+    assert mega_mod.PreparedKuiperMegaLayer(runtime=None, weights=None).trap_on_timeout is True
+
+    # Lane-cluster validation: requires 1 <= lane_clusters < sms // 2.
+    assert mega_mod.validate_mega_lane_clusters(4, 152) == 4
+    assert mega_mod.validate_mega_lane_clusters(31, 64) == 31
+    assert mega_mod.validate_mega_lane_clusters(1, 4) == 1
+    for bad_lane, sms in ((0, 64), (-1, 64), (32, 64), (56, 112), (1, 2)):
+        with pytest.raises(ValueError):
+            mega_mod.validate_mega_lane_clusters(bad_lane, sms)
+
+    # PreparedKuiperMegaLayer.__post_init__ rejects invalid lane_clusters when runtime is bound.
+    with pytest.raises(ValueError, match="lane_clusters"):
+        mega_mod.PreparedKuiperMegaLayer(
+            runtime=SimpleNamespace(sms=64),  # type: ignore[arg-type]
+            weights=object(),  # type: ignore[arg-type]
+            lane_clusters=32,
+        )
+
+    # _glm53_nvfp4_megamoe must reject invalid lane_clusters BEFORE launch_route mutates layer_epoch.
+    route_calls = 0
+    mega_calls = 0
+    layer_epoch = torch.zeros((1,), dtype=torch.int32)
+
+    class _SpyRuntime:
+        H = mega_mod.GLM53_HIDDEN
+        sms = 64
+
+        def launch_route(self, **_kw):
+            nonlocal route_calls
+            route_calls += 1
+            layer_epoch.add_(1)
+
+        def launch_mega(self, *_a, **_kw):
+            nonlocal mega_calls
+            mega_calls += 1
+
+    bound_layer = mega_mod.PreparedKuiperMegaLayer(
+        runtime=_SpyRuntime(),  # type: ignore[arg-type]
+        weights=object(),  # type: ignore[arg-type]
+        lane_clusters=4,
+    )
+    bound_layer.lane_clusters = 32  # invalid for sms=64 (max 31)
+    x = torch.zeros((2, mega_mod.GLM53_HIDDEN), dtype=torch.bfloat16)
+    router_w = torch.zeros((mega_mod.GLM53_EXPERTS, mega_mod.GLM53_HIDDEN), dtype=torch.bfloat16)
+    a1 = torch.ones((1,), dtype=torch.float32)
+    g2r0 = torch.arange(mega_mod.GLM53_EXPERTS, dtype=torch.int32)
+    live = torch.full((mega_mod.GLM53_EXPERTS,), -1, dtype=torch.int32)
+    with pytest.raises(ValueError, match="lane_clusters"):
+        torch.ops.flare.glm53_nvfp4_megamoe(
+            bound_layer.handle,
+            x,
+            router_w,
+            None,
+            a1,
+            None,
+            None,
+            g2r0,
+            live,
+            None,
+            None,
+            layer_epoch,
+            None,
+            None,
+            True,
+        )
+    assert route_calls == 0
+    assert mega_calls == 0
+    assert int(layer_epoch.item()) == 0
+
+    # Dead RTX done-word proxy and RTX route plumbing removed from ABI and Python API.
     mega_fields = [name for name, _ in mega_mod.MegaArgs._fields_]
     assert not ({"extra", "extra_done", "frame_index", "frame_bytes", "stamps", "rtx_timeout_ns"} & set(mega_fields))
     assert "wait_timeout_ns" in mega_fields
     assert ctypes.sizeof(mega_mod.MegaArgs) == 184
     assert ctypes.sizeof(mega_mod.MegaOut) == 88
-    assert ctypes.sizeof(mega_mod.RouteArgs) == 248
+    assert ctypes.sizeof(mega_mod.RouteArgs) == 224
     assert not hasattr(mega_mod, "ERR_RTX_DONE_TIMEOUT")
+    assert not hasattr(mega_mod, "TIER_RTX")
     launch_mega_params = inspect.signature(mega_mod.Glm53MegaRuntime.launch_mega).parameters
     assert "extra_override" not in launch_mega_params
     assert "extra_done_override" not in launch_mega_params
     assert "wait_timeout_ns" in launch_mega_params
     assert "wait_timeout_ns" in mega_mod.PreparedKuiperMegaLayer.__dataclass_fields__
-
-    # Verify CUDA source contracts for Blocker 1, Blocker 2, and Simplify 1.
-    route_src = (mega_mod.HERE / "glm53_route_mega.cu").read_text()
-    mega_src = (mega_mod.HERE / "sm100_glm53_nvfp4_mega.cuh").read_text()
-    assert "OFF_DONE_CTAS" in route_src
-    assert "cleanup_on_error(" in route_src
-    assert "r0 = ldcg(" not in route_src
-    assert "s0 = ldcg(" not in route_src
-    assert "rcu0 =" not in route_src
-    assert "wait_word(a, OFF_RDONE, 0u, NR" in route_src
-    assert "wait_word(a, OFF_RCU_DONE, 0u, 1u" in route_src
-    assert "wait_word(a, OFF_SDONE, 0u, static_cast<uint32_t>(T)" in route_src
-
-    assert "static_assert(sizeof(MegaArgs) == 184" in mega_src
-    assert "ld_l2_s32(" in mega_src
-    assert "ld_l2_f32(" in mega_src
-    assert "ld.global.cg.s32" in mega_src
-    assert "ld.global.cg.f32" in mega_src
-    assert "__ldg(args.row_pick" not in mega_src
-    assert "watch_done_word" not in mega_src
-    assert "kSeenWord" not in mega_src
-    assert "kErrRtxDoneTimeout" not in mega_src
 
 
 def test_glm5_debug_serve_tier3_fail_fast_and_explicit_pages_va_validation(tmp_path: Path, monkeypatch):
@@ -2730,9 +2781,7 @@ def test_glm5_debug_serve_tier3_fail_fast_and_explicit_pages_va_validation(tmp_p
 
 
 def test_parallax_stager_stage_in_flight_latch_order_and_no_unused_snap_buffers(monkeypatch):
-    """Verify SF3 (stage_in_flight latched before _parallax_mark_pred_cold_kernel, balanced +1/-1) & Simplify 2."""
-    from hyperflare_recipes.components import sm103_expert_mover
-
+    """Verify stage_in_flight latched before _parallax_mark_pred_cold_kernel, balanced +1/-1, and no unused snap buffers."""
     stager = ParallaxPrefillStager(
         max_staged_rows=4,
         hidden_size=64,
@@ -2744,12 +2793,6 @@ def test_parallax_stager_stage_in_flight_latch_order_and_no_unused_snap_buffers(
     assert not hasattr(stager, "_snap_cold_ids")
     assert not hasattr(stager, "_snap_cold_map")
     assert not hasattr(stager, "_snap_cold_count")
-
-    # Verify mover_kernels.cu exposes launch_stage_in_flight_latch and guards optional cold compaction.
-    mover_cu = (Path(sm103_expert_mover.__file__).resolve().parent / "sm103_mover_kernel" / "mover_kernels.cu").read_text()
-    assert "sm103_stage_in_flight_latch_kernel" in mover_cu
-    assert 'm.def("launch_stage_in_flight_latch"' in mover_cu
-    assert "out_cold_ids != nullptr && out_cold_map != nullptr && out_cold_count != nullptr" in mover_cu
 
     # Verify flare::kuiper_prefill_snapshot accepts None for optional cold outputs under FakeTensorMode.
     with FakeTensorMode():

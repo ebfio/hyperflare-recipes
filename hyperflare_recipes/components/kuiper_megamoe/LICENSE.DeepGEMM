@@ -63,8 +63,9 @@ Attribution & Provenance Note for hyperflare_recipes/components/kuiper_megamoe/
      interleave, output1_gate_scale / output1_scale / output2_scale, and FP32 routing-weight multiplication in combine).
    - Freed bits 48..63 of tile_words[2*t + 1] (no finalize election needed) so H=6144 (48 GEMM-2 N-blocks) and
      Ergo H=8192 (64 GEMM-2 N-blocks) fit cleanly within uint64_t tile completion masks.
-   - Added non-hanging bounded timeout (rtx_timeout_ns via %globaltimer) on the RTX done-word proxy that records
-     structured fault bits into MegaArgs.error_flag and wakes combine warps gracefully (with optional trap bit).
+   - Removed the multi-GPU RTX done-word proxy and added bounded internal tile-handoff timeouts
+     (wait_timeout_ns via %globaltimer) that record structured fault bits into MegaArgs.error_flag and fail closed
+     (kMegaTrapOnTimeout enabled by default in production).
    - Added optional fused shared_out (BF16) addition in combine and optional SM103 expert-mover RCU layer_epoch exit.
 
 2. glm53_route_mega.cu is derived from chronarion/ink2 mega/route5.cu (MIT, Copyright (c) 2026 chronarion).

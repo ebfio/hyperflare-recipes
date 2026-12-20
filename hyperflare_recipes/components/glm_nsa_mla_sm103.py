@@ -403,7 +403,8 @@ def _glm_nsa_sparse_mla(
     normalizer = tl.zeros((BLOCK_H,), tl.float32)
     accumulator = tl.zeros((BLOCK_H, 512), tl.float32)
 
-    for tile in range(split, tl.cdiv(WIDTH, BLOCK_N), SPLITS):
+    n_blocks = tl.cdiv(tl.minimum(tl.maximum(count.to(tl.int32), 0), WIDTH), BLOCK_N)
+    for tile in range(split, n_blocks, SPLITS):
         column = tile * BLOCK_N + columns
         raw_idx = tl.load(
             Selected + row.to(tl.int64) * selected_row_stride + column,

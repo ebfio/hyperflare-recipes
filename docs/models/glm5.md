@@ -34,11 +34,14 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
 - **Decode (`M <= 64`):** Uses the fused SM103 NVFP4 MegaMoE kernel
   (`kuiper_megamoe`), combining routing, activation quantization, HBM experts,
   and a dedicated Grace C2C TMA lane (`--mega-lane-clusters`, default `4`).
-  Passing `--no-mega-moe` falls back to per-shape TRT-LLM tier runners (`hbm`
-  and `cold_direct`), whose additional metadata and graph state cap default
-  `134 HBM / 122 Grace` legacy MTP on a 256 GiB GB300 at `--max-concurrency 15`
-  (use `--max-concurrency 15`, `--online-mxfp8`, or a custom
-  `--tier-placement-json` when disabling MegaMoE).
+  Because `glm53_route_mega_kernel` launches `48 + T` co-resident CTAs with
+  cross-CTA barriers, `kuiper_megamoe` requires at least `48 + max_tokens`
+  (`112` for default `M <= 64`) even compute SMs (after subtracting any
+  persistent mover worker SMs). Passing `--no-mega-moe` falls back to per-shape
+  TRT-LLM tier runners (`hbm` and `cold_direct`), whose additional metadata and
+  graph state cap default `134 HBM / 122 Grace` legacy MTP on a 256 GiB GB300 at
+  `--max-concurrency 15` (use `--max-concurrency 15`, `--online-mxfp8`, or a
+  custom `--tier-placement-json` when disabling MegaMoE).
 - **Prefill (`M > 64`):** Uses a 1-buffer selective TMA prefill stager
   (`ParallaxPrefillStager`) with a Dekker snapshot/exit protocol and direct
   mapped-host fallback when the persistent mover worker is inactive.
@@ -87,7 +90,8 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
   back to per-shape TRT-LLM tier runners (caps default `134 HBM / 122 Grace`
   legacy MTP at `--max-concurrency 15` on a 256 GiB GB300).
 - `--mega-lane-clusters N`: Number of 2-CTA SM103 MegaMoE clusters dedicated to
-  the Grace C2C TMA lane (`1..32`, default `4`).
+  the Grace C2C TMA lane (`1..32`, default `4`; must satisfy
+  `1 <= N < even_compute_sms // 2`).
 - `--mega-steal`: Allow idle HBM MegaMoE clusters to steal remaining Grace C2C
   tiles.
 - `--draft-checkpoint PATH`: Local directory containing a DFlash2 draft
@@ -107,9 +111,10 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
   prior to strict transient scoping and remain to be re-qualified alongside the
   newly added `launch_mega` Layer-2 CUDA test:
   - Layer-2 CUDA numerical parity (`tests/recipes/test_glm5_parallax_cuda.py`):
-    prior 9 tests passed on GB300; a 10th end-to-end `launch_route` +
-    `launch_mega` / `flare::glm53_nvfp4_megamoe` + simulated mover-swap test is
-    added and pending GB300 re-run.
+    prior 9 tests passed on GB300; new end-to-end `launch_route` +
+    `launch_mega` / `flare::glm53_nvfp4_megamoe` + simulated mover-swap and
+    `_parallax_*` prefill Triton kernel parity tests are added and pending GB300
+    re-run.
   - SM103-native DFlash2 (`130 HBM / 126 Grace`, `--max-concurrency 16`,
     `--speculative-graph-budget 64`, including a `7,030`-token chunked-prefill
     prompt) is verified end-to-end on GB300 via `ignition export` + native

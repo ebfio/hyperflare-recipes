@@ -34,8 +34,9 @@
 //          shared_out_bf16[tok]) in FP32 with a single final BF16 rounding.
 //   5. Bounded non-hanging timeout + RCU epoch integration:
 //        * Internal tile handoff waits enforce wait_timeout_ns via %globaltimer; on timeout,
-//          records fault bits into MegaArgs.error_flag (.sys release) so all CTAs exit gracefully
-//          without hanging (optional kMegaTrapOnTimeout for crash-fast).
+//          records fault bits into MegaArgs.error_flag (.sys release) and fails closed
+//          (kMegaTrapOnTimeout enabled by default in production; non-trap diagnostic mode skips
+//          unfinished down buffers cleanly).
 //        * Optional MegaArgs.layer_epoch pointer closes the SM103 8-SM dynamic mover's Dekker/RCU
 //          epoch automatically when the last CTA completes GEMM (zero extra kernel launch).
 
@@ -94,7 +95,7 @@ struct SM100_MMA_NVF4_2x1SM_SS {
 
 // MegaArgs.flags bit definitions
 constexpr uint32_t kMegaSteal = 1u << 0;          // idle HBM clusters steal remaining Grace C2C tiles
-constexpr uint32_t kMegaTrapOnTimeout = 1u << 1;  // trap after recording error_flag on timeout (default: clean exit)
+constexpr uint32_t kMegaTrapOnTimeout = 1u << 1;  // trap after recording error_flag on timeout (default in production)
 
 // MegaArgs.error_flag bit definitions (written with st/atom release.sys on fault)
 constexpr uint32_t kErrL1WaitTimeout = 1u << 1;
@@ -256,7 +257,8 @@ constexpr uint64_t kDefaultTimeoutNs = 10000000000ULL;  // 10 seconds
 #define KUIPER_MEGA_SPIN_LOG2 27
 #endif
 
-// Bounded spin helper for internal GPU tile handoffs. Returns true on success, false on timeout.
+// Warp-uniform bounded spin helper for internal GPU tile handoffs (pred() must return a
+// warp-uniform bool). Returns true on success, false on timeout (or traps if kMegaTrapOnTimeout).
 template <typename pred_t>
 CUTLASS_DEVICE bool spin_until_bounded(const MegaArgs& args, uint32_t err_code, const pred_t& pred) {
     if (pred())
@@ -267,8 +269,14 @@ CUTLASS_DEVICE bool spin_until_bounded(const MegaArgs& args, uint32_t err_code, 
     while (not pred()) {
         ++spins;
         if ((spins & 255u) == 0u) {
-            if (globaltimer_ns() - t0 > timeout_ns or spins >= (1u << KUIPER_MEGA_SPIN_LOG2)) {
-                record_error_sys(args, err_code | (static_cast<uint32_t>(blockIdx.x) << 16));
+            const bool timed_out = __shfl_sync(
+                0xffffffffu,
+                (globaltimer_ns() - t0 > timeout_ns or spins >= (1u << KUIPER_MEGA_SPIN_LOG2)) ? 1 : 0,
+                0) != 0;
+            if (timed_out) {
+                if (ptx::get_lane_idx() == 0u)
+                    record_error_sys(args, err_code | (static_cast<uint32_t>(blockIdx.x) << 16));
+                __syncwarp();
                 if ((args.flags & kMegaTrapOnTimeout) != 0u)
                     asm volatile("trap;");
                 return false;
@@ -584,9 +592,16 @@ sm100_glm53_nvfp4_mega_impl(
             if (not is_l1) {
                 // Wait until all GEMM 1 blocks of this tile have quantized & published l2_acts/l2_sf.
                 const uint64_t* word = args.tile_words + 2 * tile_idx;
-                spin_until_bounded(args, kErrL1WaitTimeout, [&]() {
-                    return (ld_acquire_gpu(word) & Config::kL1DoneMask) == Config::kL1DoneMask;
+                const bool l1_ok = spin_until_bounded(args, kErrL1WaitTimeout, [&]() {
+                    return __all_sync(
+                        0xffffffffu,
+                        (ld_acquire_gpu(word) & Config::kL1DoneMask) == Config::kL1DoneMask);
                 });
+                if (not l1_ok) {
+                    // Fail closed: cannot issue TMA over unfinished l2_acts/l2_sf or skip
+                    // full_barriers arrival without wedging the 2-CTA MMA/epilogue pipeline.
+                    asm volatile("trap;");
+                }
                 fence_proxy_async_global();
             }
 
@@ -1110,6 +1125,7 @@ sm100_glm53_nvfp4_mega_impl(
         bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
         uint32_t unit = ptx::ld_shared(&shared_storage.combine_base) + epilogue_warp_idx;
 
+        bool combine_timed_out = false;
         while (unit < num_units) {
             const uint32_t token_idx = unit / kNumCombineChunks;
             const uint32_t chunk_idx = unit - token_idx * kNumCombineChunks;
@@ -1121,16 +1137,13 @@ sm100_glm53_nvfp4_mega_impl(
             // Wait for both GEMM 2 N-blocks of this 256-col chunk across all active HBM/Grace slots of token_idx.
             const uint64_t need = 3ull << (2 * chunk_idx);
             const uint64_t* l2_word = args.tile_words + 2 * (stored_row >= 0 ? static_cast<uint32_t>(stored_row) / BLOCK_M : 0u) + 1;
-            spin_until_bounded(args, kErrL2WaitTimeout, [&]() {
-                return __all_sync(0xffffffffu, stored_row < 0 or (ld_acquire_gpu(l2_word) & need) == need);
-            });
-
-            uint4 rows[kNumTopk];
-            #pragma unroll
-            for (uint32_t slot = 0; slot < kNumTopk; ++slot) {
-                const int32_t r = __shfl_sync(0xffffffffu, stored_row, slot);
-                if (r >= 0)
-                    rows[slot] = ld_l2(args.down + static_cast<uint64_t>(token_idx * kNumTopk + slot) * kHidden + col);
+            bool l2_ok = false;
+            if (not combine_timed_out) {
+                l2_ok = spin_until_bounded(args, kErrL2WaitTimeout, [&]() {
+                    return __all_sync(0xffffffffu, stored_row < 0 or (ld_acquire_gpu(l2_word) & need) == need);
+                });
+                if (not l2_ok)
+                    combine_timed_out = true;
             }
 
             float acc[8];
@@ -1138,16 +1151,26 @@ sm100_glm53_nvfp4_mega_impl(
             for (uint32_t v = 0; v < 8; ++v)
                 acc[v] = 0.0f;
 
-            #pragma unroll
-            for (uint32_t slot = 0; slot < kNumTopk; ++slot) {
-                const int32_t r = __shfl_sync(0xffffffffu, stored_row, slot);
-                if (r >= 0) {
-                    const float g = __shfl_sync(0xffffffffu, slot_gamma, slot);
-                    const uint32_t w[4] = {rows[slot].x, rows[slot].y, rows[slot].z, rows[slot].w};
-                    #pragma unroll
-                    for (uint32_t v = 0; v < 4; ++v) {
-                        acc[2 * v] = __fmaf_rn(g, __uint_as_float(w[v] << 16), acc[2 * v]);
-                        acc[2 * v + 1] = __fmaf_rn(g, __uint_as_float(w[v] & 0xffff0000u), acc[2 * v + 1]);
+            if (l2_ok) {
+                uint4 rows[kNumTopk];
+                #pragma unroll
+                for (uint32_t slot = 0; slot < kNumTopk; ++slot) {
+                    const int32_t r = __shfl_sync(0xffffffffu, stored_row, slot);
+                    if (r >= 0)
+                        rows[slot] = ld_l2(args.down + static_cast<uint64_t>(token_idx * kNumTopk + slot) * kHidden + col);
+                }
+
+                #pragma unroll
+                for (uint32_t slot = 0; slot < kNumTopk; ++slot) {
+                    const int32_t r = __shfl_sync(0xffffffffu, stored_row, slot);
+                    if (r >= 0) {
+                        const float g = __shfl_sync(0xffffffffu, slot_gamma, slot);
+                        const uint32_t w[4] = {rows[slot].x, rows[slot].y, rows[slot].z, rows[slot].w};
+                        #pragma unroll
+                        for (uint32_t v = 0; v < 4; ++v) {
+                            acc[2 * v] = __fmaf_rn(g, __uint_as_float(w[v] << 16), acc[2 * v]);
+                            acc[2 * v + 1] = __fmaf_rn(g, __uint_as_float(w[v] & 0xffff0000u), acc[2 * v + 1]);
+                        }
                     }
                 }
             }

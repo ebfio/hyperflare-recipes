@@ -15,7 +15,7 @@ Key features:
   * Zero duplicate weight copy: encodes TMA descriptors directly over HyperFlare's existing
     TRT-LLM `MajorK` + `R128c4` HBM weights (`TrtllmNvfp4Experts`) and mapped Grace C2C weights.
   * Dynamic live tier indirection: supports both direct `expert_to_slot`/`slot_tier` device arrays
-    AND live `sm103_expert_mover` RCU (`global_to_r0_map`, `live_slot_map`, `tier2_map`,
+    AND live `sm103_expert_mover` RCU (`global_to_r0_map`, `live_slot_map`,
     `layer_epoch`, `mover_queue_hdr`) with Dekker enter in `glm53_route_mega` and Dekker exit on
     the last CTA finishing GEMM in `sm100_glm53_nvfp4_mega_impl`.
   * 100% `FakeTensorMode` & CUDA Graph capture compatible via `torch.library.custom_op`:
@@ -57,7 +57,6 @@ GLM53_ROUTE_NR = 48  # 6 K-groups x 8 expert tiles (matches kuiper_route::NR)
 
 # Tier codes matching glm53_route_mega.cu
 TIER_HBM = 0
-TIER_RTX = 1
 TIER_GRACE = 2
 TIER_NONE = -1
 
@@ -84,7 +83,7 @@ ERR_ROUTE_TILE_OVERFLOW = 1 << 11
 DEFAULT_MEGA_LANE = 4
 DEFAULT_MEGA_STEAL = False
 DEFAULT_MEGA_WAIT_TIMEOUT_MS = 10000
-DEFAULT_MEGA_TRAP_ON_TIMEOUT = False
+DEFAULT_MEGA_TRAP_ON_TIMEOUT = True
 
 # Compile flags (SM103a/SM100a, no FMA contraction so exact rounding matches reference)
 MEGA_NVCC_FLAGS = (
@@ -200,11 +199,8 @@ class RouteArgs(ctypes.Structure):
         ("slot_tier", ctypes.c_void_p),
         ("global_to_r0_map", ctypes.c_void_p),
         ("live_slot_map", ctypes.c_void_p),
-        ("tier2_map", ctypes.c_void_p),
         ("layer_epoch", ctypes.c_void_p),
         ("mover_queue_hdr", ctypes.c_void_p),
-        ("idsb", ctypes.c_void_p),
-        ("gamb", ctypes.c_void_p),
         ("error_flag", ctypes.c_void_p),
         ("wait_timeout_ns", ctypes.c_uint64),
         ("m", MegaOut),
@@ -238,6 +234,24 @@ def validate_route_coresidency_sms(
             f"(route_nr={route_nr} + max_tokens={max_tokens}), got {even_sms}"
         )
     return even_sms
+
+
+def validate_mega_lane_clusters(lane_clusters: int, sms: int) -> int:
+    """Validate that `lane_clusters` satisfies `1 <= lane_clusters < sms // 2`.
+
+    Called during layer construction and before `launch_route` so an invalid lane configuration
+    raises `ValueError` before Dekker `layer_epoch` is mutated.
+    """
+    lane = int(lane_clusters)
+    num_clusters = int(sms) // 2
+    if num_clusters < 2:
+        raise ValueError(f"Glm53MegaRuntime requires >= 4 compute SMs (>= 2 clusters), got sms={sms}")
+    if not (1 <= lane < num_clusters):
+        raise ValueError(
+            f"MegaMoE lane_clusters must satisfy 1 <= lane_clusters < sms // 2 "
+            f"(got lane_clusters={lane}, sms={sms}, max_lane_clusters={num_clusters - 1})"
+        )
+    return lane
 
 
 # ---- Pure-CPU Reference & Verification Math Helpers (used by CPU pytest & GPU gate) -------------------------
@@ -400,7 +414,7 @@ def build_dynamic_two_part_task_table(
 
     Arbitrarily interleaved HBM (tier 0) and Grace (tier 2) global experts are partitioned so that
     ALL active HBM tiles occupy `[0, nh)` and ALL active Grace tiles occupy `[nh, nh + ng)`, with
-    `tile_expert[t] = expert_to_slot[global_e]` (live slot indirection). RTX (tier 1) and padded
+    `tile_expert[t] = expert_to_slot[global_e]` (live slot indirection). Disabled and padded
     picks receive `src2dst = -1`. Supports torch tensors, numpy arrays, or Python lists.
     """
     ids_list = _to_nested_list(topk_ids)
@@ -1010,13 +1024,10 @@ class Glm53MegaRuntime:
         slot_tier: torch.Tensor | None = None,
         global_to_r0_map: torch.Tensor | None = None,
         live_slot_map: torch.Tensor | None = None,
-        tier2_map: torch.Tensor | None = None,
         layer_epoch: torch.Tensor | None = None,
         mover_queue_hdr: torch.Tensor | None = None,
         error_flag: torch.Tensor | None = None,
         padding: torch.Tensor | None = None,
-        idsb: torch.Tensor | None = None,
-        gamb: torch.Tensor | None = None,
         num_r0_experts: int = GLM53_EXPERTS,
         max_predict_rows: int = GLM53_MAX_TOKENS,
         wait_timeout_ns: int = 10_000_000_000,
@@ -1048,11 +1059,8 @@ class Glm53MegaRuntime:
             slot_tier=0 if slot_tier is None else slot_tier.data_ptr(),
             global_to_r0_map=0 if global_to_r0_map is None else global_to_r0_map.data_ptr(),
             live_slot_map=0 if live_slot_map is None else live_slot_map.data_ptr(),
-            tier2_map=0 if tier2_map is None else tier2_map.data_ptr(),
             layer_epoch=0 if layer_epoch is None else layer_epoch.data_ptr(),
             mover_queue_hdr=0 if mover_queue_hdr is None else mover_queue_hdr.data_ptr(),
-            idsb=0 if idsb is None else idsb.data_ptr(),
-            gamb=0 if gamb is None else gamb.data_ptr(),
             error_flag=0 if error_flag is None else error_flag.data_ptr(),
             wait_timeout_ns=wait_timeout_ns,
             m=mega_out,
@@ -1099,7 +1107,7 @@ class Glm53MegaRuntime:
     ) -> None:
         del layer
         assert y.dtype == torch.bfloat16 and y.is_contiguous() and y.shape == (tokens, self.H)
-        assert 1 <= lane < self.sms // 2
+        lane = validate_mega_lane_clusters(lane, self.sms)
 
         mflags = (MEGA_F_STEAL if steal else 0) | (MEGA_F_TRAP_ON_TIMEOUT if trap_on_timeout else 0)
         margs = MegaArgs(
@@ -1194,6 +1202,8 @@ class PreparedKuiperMegaLayer:
     def __post_init__(self) -> None:
         if self.moe_step_idx is None:
             self.moe_step_idx = self.layer_idx
+        if self.runtime is not None:
+            validate_mega_lane_clusters(self.lane_clusters, self.runtime.sms)
         if self.handle == 0:
             self.handle = _LAYER_HANDLES.register(self)
         else:
@@ -1215,7 +1225,6 @@ if torch is not None:
         slot_tier: torch.Tensor | None,
         global_to_r0_map: torch.Tensor | None,
         live_slot_map: torch.Tensor | None,
-        tier2_map: torch.Tensor | None,
         shared_out: torch.Tensor | None,
         error_flag: torch.Tensor | None,
         layer_epoch: torch.Tensor | None,
@@ -1228,6 +1237,7 @@ if torch is not None:
             raise RuntimeError(f"flare::glm53_nvfp4_megamoe: unregistered layer_handle={layer_handle}")
 
         rt = bound.runtime
+        lane = validate_mega_lane_clusters(bound.lane_clusters, rt.sms)
         tokens = int(x.shape[0])
         y = torch.empty((tokens, rt.H), dtype=torch.bfloat16, device=x.device)
 
@@ -1265,7 +1275,6 @@ if torch is not None:
             slot_tier=slot_tier,
             global_to_r0_map=global_to_r0_map,
             live_slot_map=live_slot_map,
-            tier2_map=tier2_map,
             layer_epoch=layer_epoch,
             mover_queue_hdr=mover_queue_hdr,
             error_flag=error_flag,
@@ -1283,7 +1292,7 @@ if torch is not None:
             shared_out=shared_out,
             error_flag=error_flag,
             layer_epoch=layer_epoch if use_dynamic_mover else None,
-            lane=bound.lane_clusters,
+            lane=lane,
             steal=bound.steal,
             trap_on_timeout=bound.trap_on_timeout,
             wait_timeout_ns=bound.wait_timeout_ns,
@@ -1302,7 +1311,6 @@ if torch is not None:
         slot_tier: torch.Tensor | None,
         global_to_r0_map: torch.Tensor | None,
         live_slot_map: torch.Tensor | None,
-        tier2_map: torch.Tensor | None,
         shared_out: torch.Tensor | None,
         error_flag: torch.Tensor | None,
         layer_epoch: torch.Tensor | None,
@@ -1361,7 +1369,6 @@ class PreparedKuiperMegaMoE:
         slot_tier: torch.Tensor | None = None,
         global_to_r0_map: torch.Tensor | None = None,
         live_slot_map: torch.Tensor | None = None,
-        tier2_map: torch.Tensor | None = None,
         shared_out: torch.Tensor | None = None,
         error_flag: torch.Tensor | None = None,
         layer_epoch: torch.Tensor | None = None,
@@ -1378,7 +1385,6 @@ class PreparedKuiperMegaMoE:
             slot_tier,
             global_to_r0_map,
             live_slot_map,
-            tier2_map,
             shared_out,
             error_flag,
             layer_epoch,

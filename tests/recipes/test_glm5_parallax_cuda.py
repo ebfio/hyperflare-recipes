@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import triton
 
 from hyperflare_recipes.components import moe_sm103, three_tier_moe
 from hyperflare_recipes.components.fp8_indexer import (
@@ -1265,3 +1266,284 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
     assert rel_rescaled < 0.08
     rel_shift = float(((y_rescaled.float() - y_swapped.float()).norm() / y_swapped.float().norm().clamp_min(1e-6)).item())
     assert rel_shift > 0.15
+
+
+@torch.no_grad()
+def test_parallax_prefill_triton_kernels_parity_cuda():
+    """Layer-2 SM103 numerical parity test for all five _parallax_* Triton prefill routing/compaction kernels."""
+    device = _require_sm103()
+    torch.manual_seed(5302)
+
+    num_global = 256
+    num_r0 = 250
+    num_host = 154
+    hbm_sentinel = 135
+    block = 256
+    block_e = triton.next_power_of_2(max(32, num_host))
+
+    # Build a realistic sparse host-row mapping:
+    # - 6 global experts unmapped (-1)
+    # - r0 in [0, 32): movable experts in HBM (except r0=31 tests hbm_slot == hbm_sentinel boundary)
+    # - r0 in [32, 154): cold Grace experts (live_slot == -1)
+    # - r0 in [154, 250): pinned HBM-only experts (r0 >= num_host, with r0=249 having live_slot=-1 to guard OOB)
+    perm = torch.randperm(num_global, dtype=torch.int32, device=device)
+    global_to_r0 = torch.full((num_global,), -1, dtype=torch.int32, device=device)
+    global_to_r0[perm[:num_r0].long()] = torch.arange(num_r0, dtype=torch.int32, device=device)
+
+    live_slot = torch.full((num_r0,), -1, dtype=torch.int32, device=device)
+    live_slot[:31] = torch.arange(31, dtype=torch.int32, device=device)
+    live_slot[31] = hbm_sentinel  # >= HBM_SENTINEL must be masked out of HBM
+    live_slot[num_host : num_r0 - 1] = torch.arange(31, 31 + (num_r0 - 1 - num_host), dtype=torch.int32, device=device)
+    # live_slot[num_r0 - 1] remains -1 with r0 >= num_host (must not write cold_flags or remap cold).
+
+    host_scalars = torch.randn((num_host, 4), dtype=torch.float32, device=device)
+
+    g2r0_cpu = global_to_r0.cpu().tolist()
+    live_cpu = live_slot.cpu().tolist()
+    scalars_cpu = host_scalars.cpu()
+
+    def _run_and_verify(
+        *,
+        use_pre_attn: bool,
+        max_staged: int,
+        pred_ids: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> None:
+        cold_flags = torch.zeros((num_host,), dtype=torch.int32, device=device)
+        r0_to_slot = torch.full((num_host,), -1 if use_pre_attn else 7, dtype=torch.int32, device=device)
+        pred_src = torch.full((max_staged,), -99, dtype=torch.int32, device=device)
+        delta_src = torch.full((max_staged,), -99, dtype=torch.int32, device=device)
+        all_src = torch.full((max_staged,), -99, dtype=torch.int32, device=device)
+        pred_count = torch.tensor([0 if use_pre_attn else 99], dtype=torch.int32, device=device)
+        delta_count = torch.zeros((1,), dtype=torch.int32, device=device)
+        total_count = torch.zeros((1,), dtype=torch.int32, device=device)
+        dst_o1 = torch.full((max_staged,), -7.0, dtype=torch.float32, device=device)
+        dst_o1g = torch.full((max_staged,), -7.0, dtype=torch.float32, device=device)
+        dst_o2 = torch.full((max_staged,), -7.0, dtype=torch.float32, device=device)
+        dst_ga = torch.full((max_staged,), -7.0, dtype=torch.float32, device=device)
+        t1_ids = torch.empty_like(ids)
+        t1_w = torch.empty_like(weights)
+        t3_ids = torch.empty_like(ids)
+        t3_w = torch.empty_like(weights)
+
+        # Pure-PyTorch reference state.
+        ref_r0_to_slot = [-1] * num_host
+        ref_pred_src: list[int] = []
+        ref_all_src: list[int] = []
+        ref_pred_cnt = 0
+
+        if use_pre_attn:
+            pred_total = int(pred_ids.numel())
+            three_tier_moe._parallax_mark_pred_cold_kernel[(triton.cdiv(pred_total, block),)](
+                pred_ids,
+                global_to_r0,
+                live_slot,
+                cold_flags,
+                TOTAL=pred_total,
+                NUM_GLOBAL=num_global,
+                NUM_R0=num_r0,
+                NUM_HOST=num_host,
+                BLOCK=block,
+                num_warps=4,
+            )
+            three_tier_moe._parallax_compact_pred_list_kernel[(1,)](
+                cold_flags,
+                pred_src,
+                all_src,
+                r0_to_slot,
+                pred_count,
+                NUM_HOST=num_host,
+                MAX_STAGED=max_staged,
+                BLOCK_E=block_e,
+                num_warps=4,
+            )
+
+            ref_pred_flags = [0] * num_host
+            for g in pred_ids.reshape(-1).cpu().tolist():
+                if 0 <= g < num_global:
+                    r0 = g2r0_cpu[g]
+                    if 0 <= r0 < num_r0 and live_cpu[r0] < 0 and r0 < num_host:
+                        ref_pred_flags[r0] = 1
+            pred_cold = [e for e, f in enumerate(ref_pred_flags) if f != 0]
+            ref_pred_cnt = min(len(pred_cold), max_staged)
+            for slot, e in enumerate(pred_cold[:ref_pred_cnt]):
+                ref_r0_to_slot[e] = slot
+                ref_pred_src.append(e)
+                ref_all_src.append(e)
+
+            torch.cuda.synchronize(device)
+            assert cold_flags.cpu().tolist() == ref_pred_flags
+            assert int(pred_count.item()) == ref_pred_cnt
+            assert pred_src[:ref_pred_cnt].cpu().tolist() == ref_pred_src
+            assert all_src[:ref_pred_cnt].cpu().tolist() == ref_all_src
+            assert r0_to_slot.cpu().tolist() == ref_r0_to_slot
+
+        cold_flags.zero_()
+        total = int(ids.numel())
+        three_tier_moe._parallax_mark_and_split_hbm_kernel[(triton.cdiv(total, block),)](
+            ids,
+            weights,
+            global_to_r0,
+            live_slot,
+            cold_flags,
+            t1_ids,
+            t1_w,
+            TOTAL=total,
+            NUM_GLOBAL=num_global,
+            NUM_R0=num_r0,
+            NUM_HOST=num_host,
+            HBM_SENTINEL=hbm_sentinel,
+            BLOCK=block,
+            num_warps=4,
+        )
+        three_tier_moe._parallax_compact_delta_and_scalars_kernel[(1,)](
+            cold_flags,
+            r0_to_slot,
+            pred_count,
+            delta_src,
+            all_src,
+            delta_count,
+            total_count,
+            host_scalars,
+            dst_o1,
+            dst_o1g,
+            dst_o2,
+            dst_ga,
+            NUM_HOST=num_host,
+            MAX_STAGED=max_staged,
+            BLOCK_E=block_e,
+            USE_PRE_ATTN=use_pre_attn,
+            num_warps=4,
+        )
+        three_tier_moe._parallax_remap_cold_routes_kernel[(triton.cdiv(total, block),)](
+            ids,
+            weights,
+            global_to_r0,
+            live_slot,
+            r0_to_slot,
+            t3_ids,
+            t3_w,
+            TOTAL=total,
+            NUM_GLOBAL=num_global,
+            NUM_R0=num_r0,
+            NUM_HOST=num_host,
+            COLD_SENTINEL=max_staged,
+            BLOCK=block,
+            num_warps=4,
+        )
+        torch.cuda.synchronize(device)
+
+        # Reference HBM split, delta compaction, scalar gather, and cold route remap.
+        ids_flat = ids.reshape(-1).cpu().tolist()
+        w_flat = weights.reshape(-1).cpu().tolist()
+        ref_t1_ids: list[int] = []
+        ref_t1_w: list[float] = []
+        ref_cold_flags = [0] * num_host
+        for g, w in zip(ids_flat, w_flat, strict=True):
+            r0 = g2r0_cpu[g] if 0 <= g < num_global else -1
+            hbm = live_cpu[r0] if 0 <= r0 < num_r0 else -1
+            in_hbm = 0 <= r0 < num_r0 and 0 <= hbm < hbm_sentinel
+            in_cold = 0 <= r0 < num_r0 and hbm < 0 and r0 < num_host
+            ref_t1_ids.append(hbm if in_hbm else hbm_sentinel)
+            ref_t1_w.append(w if in_hbm else 0.0)
+            if in_cold:
+                ref_cold_flags[r0] = 1
+
+        base_off = ref_pred_cnt if use_pre_attn else 0
+        delta_cands = [e for e in range(num_host) if ref_cold_flags[e] != 0 and ref_r0_to_slot[e] < 0]
+        rem = max(max_staged - base_off, 0)
+        ref_delta_cnt = min(len(delta_cands), rem)
+        ref_total_cnt = base_off + ref_delta_cnt
+        ref_delta_src = delta_cands[:ref_delta_cnt]
+        for d_idx, e in enumerate(ref_delta_src):
+            slot = base_off + d_idx
+            ref_r0_to_slot[e] = slot
+            ref_all_src.append(e)
+
+        ref_o1 = torch.tensor([float(scalars_cpu[e, 0]) for e in ref_all_src], dtype=torch.float32)
+        ref_o1g = torch.tensor([float(scalars_cpu[e, 1]) for e in ref_all_src], dtype=torch.float32)
+        ref_o2 = torch.tensor([float(scalars_cpu[e, 2]) for e in ref_all_src], dtype=torch.float32)
+        ref_ga = torch.tensor([float(scalars_cpu[e, 3]) for e in ref_all_src], dtype=torch.float32)
+
+        ref_t3_ids: list[int] = []
+        ref_t3_w: list[float] = []
+        for g, w in zip(ids_flat, w_flat, strict=True):
+            r0 = g2r0_cpu[g] if 0 <= g < num_global else -1
+            hbm = live_cpu[r0] if 0 <= r0 < num_r0 else -1
+            in_cold = 0 <= r0 < num_r0 and hbm < 0 and r0 < num_host
+            c_slot = ref_r0_to_slot[r0] if in_cold else -1
+            cold_ok = in_cold and 0 <= c_slot < max_staged
+            ref_t3_ids.append(c_slot if cold_ok else max_staged)
+            ref_t3_w.append(w if cold_ok else 0.0)
+
+        assert cold_flags.cpu().tolist() == ref_cold_flags
+        assert t1_ids.reshape(-1).cpu().tolist() == ref_t1_ids
+        torch.testing.assert_close(t1_w.reshape(-1).cpu(), torch.tensor(ref_t1_w, dtype=torch.float32), rtol=0, atol=0)
+        assert int(delta_count.item()) == ref_delta_cnt
+        assert int(total_count.item()) == ref_total_cnt
+        assert delta_src[:ref_delta_cnt].cpu().tolist() == ref_delta_src
+        assert all_src[:ref_total_cnt].cpu().tolist() == ref_all_src
+        assert r0_to_slot.cpu().tolist() == ref_r0_to_slot
+        torch.testing.assert_close(dst_o1[:ref_total_cnt].cpu(), ref_o1, rtol=0, atol=0)
+        torch.testing.assert_close(dst_o1g[:ref_total_cnt].cpu(), ref_o1g, rtol=0, atol=0)
+        torch.testing.assert_close(dst_o2[:ref_total_cnt].cpu(), ref_o2, rtol=0, atol=0)
+        torch.testing.assert_close(dst_ga[:ref_total_cnt].cpu(), ref_ga, rtol=0, atol=0)
+        if ref_total_cnt < max_staged:
+            assert (dst_o1[ref_total_cnt:].cpu() == -7.0).all()
+        assert t3_ids.reshape(-1).cpu().tolist() == ref_t3_ids
+        torch.testing.assert_close(t3_w.reshape(-1).cpu(), torch.tensor(ref_t3_w, dtype=torch.float32), rtol=0, atol=0)
+
+    # Helper mapping r0 indices back to their global expert IDs.
+    r0_to_g = perm[:num_r0]
+    unmapped_g = int(perm[num_r0].item())
+
+    # Build deterministic mixed routes: HBM movable, HBM sentinel boundary, pinned HBM, pinned -1 guard,
+    # unmapped global, out-of-range/masked (-1, num_global), predicted cold, and delta cold experts.
+    pred_r0 = torch.tensor([0, 5, 31, 33, 40, 40, 55, 70, 160, 249], dtype=torch.long, device=device)
+    pred_ids = torch.cat((r0_to_g[pred_r0], torch.tensor([-1, num_global, unmapped_g], dtype=torch.int32, device=device)))
+
+    # 64 tokens x 8 top-k = 512 routes spanning multiple 256-thread blocks.
+    ids = torch.randint(-2, num_global + 2, (64, 8), dtype=torch.int32, device=device)
+    # Inject explicit boundary and known predicted/delta cold routes in row 0..3.
+    ids[0] = torch.tensor(
+        [
+            int(r0_to_g[0].item()),
+            int(r0_to_g[31].item()),
+            int(r0_to_g[33].item()),
+            int(r0_to_g[40].item()),
+            int(r0_to_g[160].item()),
+            int(r0_to_g[249].item()),
+            unmapped_g,
+            -1,
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    ids[1] = torch.tensor(
+        [
+            int(r0_to_g[34].item()),
+            int(r0_to_g[45].item()),
+            int(r0_to_g[80].item()),
+            int(r0_to_g[95].item()),
+            int(r0_to_g[120].item()),
+            int(r0_to_g[153].item()),
+            num_global,
+            int(r0_to_g[55].item()),
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    weights = torch.rand((64, 8), dtype=torch.float32, device=device) + 0.05
+
+    # Case 1: use_pre_attn=True without truncation (all cold experts fit).
+    _run_and_verify(use_pre_attn=True, max_staged=128, pred_ids=pred_ids, ids=ids, weights=weights)
+
+    # Case 2: use_pre_attn=False (ignores stale r0_to_slot/pred_count and stages all hit cold experts from slot 0).
+    _run_and_verify(use_pre_attn=False, max_staged=128, pred_ids=pred_ids, ids=ids, weights=weights)
+
+    # Case 3: max_staged_rows truncation with partial delta room (4 predicted + 2 delta fit out of >6).
+    _run_and_verify(use_pre_attn=True, max_staged=6, pred_ids=pred_ids, ids=ids, weights=weights)
+
+    # Case 4: max_staged_rows truncation already saturated by pre-attention predictions (0 delta room).
+    _run_and_verify(use_pre_attn=True, max_staged=3, pred_ids=pred_ids, ids=ids, weights=weights)

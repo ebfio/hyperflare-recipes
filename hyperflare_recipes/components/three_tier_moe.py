@@ -2268,7 +2268,6 @@ class PreparedThreeTierMoE:
                 self.a1_gscale,
                 global_to_r0_map=dyn.global_to_r0_map,
                 live_slot_map=dyn.live_slot_map,
-                tier2_map=None,
                 shared_out=sh_in,
                 layer_epoch=dyn.layer_epoch,
                 mover_queue_hdr=dyn.queue_header,

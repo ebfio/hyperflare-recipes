@@ -789,7 +789,8 @@ class SM103ExpertMoverRuntime:
         self.queue_header = persistent_copy(torch.tensor(list(header_init), dtype=torch.uint8, device=self.device))
         self.queue_ring = persistent_zeros((queue_capacity * req_bytes,), dtype=torch.uint8, device=self.device)
         self.predictor_bindings: list[PredictorLayerBinding] = []
-        # Omit self.layer_descs: it stores 64-bit host/HBM/table pointers that export_core must scan.
+        # Omit self.layer_descs and self.scalar_swap_descs: both store 64-bit host/HBM/table
+        # pointers that export_core must scan and relocate.
         self.binding_handle = register_mover_binding(self.binding)
         for l_idx, (tier, _) in enumerate(adapted_layers):
             if isinstance(tier, MoverBindableTierProtocol):
