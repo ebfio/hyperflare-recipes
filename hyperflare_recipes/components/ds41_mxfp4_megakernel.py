@@ -2064,6 +2064,31 @@ class PreparedDS41FullLayerMegakernel:
             **steer_kwargs,
         )
 
+    def _resolve_steering_args(
+        self,
+        token_scale: torch.Tensor | None,
+        *,
+        tokens: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        steer_scale = _prepare_steer_scale(
+            token_scale,
+            tokens=tokens,
+            device=device,
+            steer_enabled=self.steer_enabled,
+            label="W4A8 persistent layer megakernel",
+        )
+        steer_alpha = self.steer_alpha if self.steer_enabled else None
+        steer_dir = self.steer_dir if self.steer_enabled else None
+        steer_gain_delta = self.steer_gain_delta if self.steer_enabled else None
+        if self.steer_enabled and (
+            steer_alpha is None or steer_dir is None or steer_gain_delta is None
+        ):
+            raise ValueError(
+                "steering-enabled W4A8 persistent layer megakernel is missing bound steering tensors"
+            )
+        return steer_scale, steer_alpha, steer_dir, steer_gain_delta
+
     def run_post_norm(
         self,
         attended: torch.Tensor,
@@ -2091,22 +2116,9 @@ class PreparedDS41FullLayerMegakernel:
         """Run full-layer tail + fused Post-FFN mHC + next-layer Pre-Attn RMSNorm (+ optional MXFP8 quant)."""
         m = int(residual.shape[0])
         dev = residual.device
-        steer_scale = _prepare_steer_scale(
-            token_scale,
-            tokens=m,
-            device=dev,
-            steer_enabled=self.steer_enabled,
-            label="W4A8 persistent layer megakernel",
+        steer_scale, steer_alpha, steer_dir, steer_gain_delta = self._resolve_steering_args(
+            token_scale, tokens=m, device=dev
         )
-        steer_alpha = self.steer_alpha if self.steer_enabled else None
-        steer_dir = self.steer_dir if self.steer_enabled else None
-        steer_gain_delta = self.steer_gain_delta if self.steer_enabled else None
-        if self.steer_enabled and (
-            steer_alpha is None or steer_dir is None or steer_gain_delta is None
-        ):
-            raise ValueError(
-                "steering-enabled W4A8 persistent layer megakernel is missing bound steering tensors"
-            )
         o_attn = attended.reshape(attended.shape[0], -1)
         ws = self.workspace if workspace is None else workspace
         if ws is None:
@@ -2251,22 +2263,9 @@ class PreparedDS41FullLayerMegakernel:
     ):
         m = int(residual.shape[0])
         dev = residual.device
-        steer_scale = _prepare_steer_scale(
-            token_scale,
-            tokens=m,
-            device=dev,
-            steer_enabled=self.steer_enabled,
-            label="W4A8 persistent layer megakernel",
+        steer_scale, steer_alpha, steer_dir, steer_gain_delta = self._resolve_steering_args(
+            token_scale, tokens=m, device=dev
         )
-        steer_alpha = self.steer_alpha if self.steer_enabled else None
-        steer_dir = self.steer_dir if self.steer_enabled else None
-        steer_gain_delta = self.steer_gain_delta if self.steer_enabled else None
-        if self.steer_enabled and (
-            steer_alpha is None or steer_dir is None or steer_gain_delta is None
-        ):
-            raise ValueError(
-                "steering-enabled W4A8 persistent layer megakernel is missing bound steering tensors"
-            )
         o_attn = attended.reshape(attended.shape[0], -1)
         ws = self.workspace if workspace is None else workspace
         if ws is None:
