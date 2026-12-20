@@ -166,7 +166,7 @@ def _accepts_explicit_kwarg_uncached(fn, name: str) -> bool:
     )
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=256)
 def _accepts_explicit_kwarg_cached(fn, name: str) -> bool:
     return _accepts_explicit_kwarg_uncached(fn, name)
 

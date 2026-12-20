@@ -83,6 +83,8 @@ from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
+from .weights import _accepts_explicit_kwarg
+
 
 _HANDLES = itertools.count(1)
 _OWNERS: weakref.WeakValueDictionary[int, object] = weakref.WeakValueDictionary()
@@ -107,7 +109,7 @@ def supports_w4a8_canonical_presplit() -> bool:
     """Return True when active b12x exposes W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and weight_pack kwargs."""
     if not _HAS_PERSISTENT_MOE:
         return False
-    from .weights import _accepts_explicit_kwarg, _has_w4a8_canonical_presplit_constant
+    from .weights import _has_w4a8_canonical_presplit_constant
 
     if not _has_w4a8_canonical_presplit_constant():
         return False
@@ -124,8 +126,6 @@ def supports_w4a8_canonical_presplit() -> bool:
 
 def _weight_pack_kwargs(fn, weight_pack: str) -> dict[str, str]:
     """Return ``{'weight_pack': weight_pack}`` if accepted, or fail closed on unsupported canonical_presplit."""
-    from .weights import _accepts_explicit_kwarg
-
     if _accepts_explicit_kwarg(fn, "weight_pack"):
         return {"weight_pack": weight_pack}
     if weight_pack != "standard":
@@ -208,8 +208,6 @@ def w4a8_layer_megakernel_supports_steering() -> bool:
     """Return True when installed ``b12x`` full-layer W4A8 megakernel supports inline steering."""
     if not _HAS_PERSISTENT_MOE:
         return False
-    from .weights import _accepts_explicit_kwarg
-
     return bool(
         _accepts_explicit_kwarg(compile_w4a8_persistent_layer, "steer_enabled")
         and all(
@@ -223,8 +221,6 @@ def w4a8_ffn_megakernel_supports_steering() -> bool:
     """Return True when installed ``b12x`` FFN-only W4A8 megakernel supports inline steering."""
     if not _HAS_PERSISTENT_MOE:
         return False
-    from .weights import _accepts_explicit_kwarg
-
     return bool(
         _accepts_explicit_kwarg(compile_w4a8_persistent_ffn, "steer_enabled")
         and all(
@@ -1049,8 +1045,6 @@ class PreparedDS41Mxfp4Megakernel:
             )
         steer_kwargs: dict[str, object] = {}
         if self.steer_enabled:
-            from .weights import _accepts_explicit_kwarg
-
             steer_kwargs["steer_scale"] = steer_scale
             steer_kwargs["steer_alpha"] = steer_alpha
             steer_kwargs["steer_dir"] = steer_dir
@@ -1999,8 +1993,6 @@ class PreparedDS41FullLayerMegakernel:
         )
         steer_kwargs: dict[str, object] = {}
         if self.steer_enabled:
-            from .weights import _accepts_explicit_kwarg
-
             steer_kwargs["steer_scale"] = steer_scale
             steer_kwargs["steer_alpha"] = steer_alpha
             steer_kwargs["steer_dir"] = steer_dir
