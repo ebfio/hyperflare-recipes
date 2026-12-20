@@ -86,9 +86,10 @@ constexpr uint32_t kRouteErrTileOverflow = 1u << 11;
 constexpr uint32_t OFF_RDONE = 0u;                                               // 128 B line
 constexpr uint32_t OFF_SDONE = 128u;                                             // 128 B line
 constexpr uint32_t OFF_RCU_DONE = 256u;                                          // 128 B line
-constexpr uint32_t OFF_ERR = 384u;                                               // 128 B line
-constexpr uint32_t OFF_TIER = 512u;                                              // int32_t[256] = 1024 B (RCU snapshot)
-constexpr uint32_t OFF_SLOT = 1536u;                                             // int32_t[256] = 1024 B (RCU snapshot)
+constexpr uint32_t OFF_DONE_CTAS = 384u;                                         // 128 B line (grid-exit reset counter)
+constexpr uint32_t OFF_ERR = 512u;                                               // 128 B line
+constexpr uint32_t OFF_TIER = 640u;                                              // int32_t[256] = 1024 B (RCU snapshot)
+constexpr uint32_t OFF_SLOT = 1664u;                                             // int32_t[256] = 1024 B (RCU snapshot)
 constexpr uint32_t OFF_PART = 3072u;                                             // fp32 [64][256][8] = 524288 B
 constexpr uint32_t OFF_SID = OFF_PART + MAXT * E * 8u * 4u;                      // int32_t [512] = 2048 B
 constexpr uint32_t OFF_STAMP = OFF_SID + MAXT * TOPK * 4u;                       // int64_t [64] = 512 B
@@ -120,7 +121,7 @@ struct MegaOut {
     int32_t* tile_expert;     // [MAX_TILES] live HBM slot (tiles < nh) or live Grace slot (tiles >= nh)
     int32_t* tile_end;        // [MAX_TILES] end row (tile * MT + valid_rows)
     int32_t* num_tiles;       // [2] {nh, ng}
-    uint32_t* task_counts;    // [192] MegaMoE counters + kSeenWord (144) + kGemmDoneCtaWord (160)
+    uint32_t* task_counts;    // [192] MegaMoE counters + kGemmDoneCtaWord (160)
     uint64_t* tile_words;     // [2 * MAX_TILES] completion bitmasks
     unsigned long long* acc;  // [E] optional route hit counters, or null
 };
@@ -239,6 +240,40 @@ __device__ __noinline__ bool wait_word(const RouteArgs& a, uint32_t off, uint32_
         }
     }
     return true;
+}
+
+// Reset downstream MegaMoE metadata (or close standalone RCU epoch) on any post-RCU-enter
+// error exit in token block 0 so the immediately following launch_mega executes 0 GEMM tiles,
+// writes deterministic zero/shared_out to y, and closes layer_epoch odd -> even exactly once.
+__device__ __forceinline__ void cleanup_on_error(const RouteArgs& a, bool first, bool mega, bool dyn_mover) {
+    if (!first) return;
+    const int t = threadIdx.x;
+    if (mega) {
+        if (t == 0 && a.m.num_tiles != nullptr) {
+            a.m.num_tiles[0] = 0;
+            a.m.num_tiles[1] = 0;
+        }
+        if (a.m.task_counts != nullptr && t < 192) {
+            a.m.task_counts[t] = 0u;
+        }
+        if (a.m.src2dst != nullptr) {
+            for (int i = t; i < a.T * TOPK; i += THREADS) {
+                a.m.src2dst[i] = -1;
+            }
+        }
+        __syncthreads();
+        __threadfence();
+    } else if (dyn_mover && a.layer_epoch != nullptr) {
+        if (t == 0) {
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            uint32_t old_ep = 0u;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(old_ep)
+                         : "l"(a.layer_epoch)
+                         : "memory");
+        }
+        __syncthreads();
+    }
 }
 
 __device__ __forceinline__ void mma_bf16(
@@ -375,11 +410,10 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
     int32_t* dsts = reinterpret_cast<int32_t*>(wsum + NW);             // [8] layout row per pick (-1 if not HBM/Grace)
     uint32_t* s_ok = reinterpret_cast<uint32_t*>(dsts + TOPK);         // [1] wait status
 
-    // Read static inputs and monotonic counter bases before PDL wait.
+    // Read static inputs and initialize SMEM before PDL wait.
+    // Barrier counters (OFF_RDONE, OFF_SDONE, OFF_RCU_DONE, OFF_DONE_CTAS) are reset to 0 by the
+    // last exiting CTA of the previous launch and read strictly after pdl_wait().
     const float bias = (a.bias != nullptr) ? a.bias[t] : 0.0f;
-    const uint32_t r0 = ldcg(a.scratch + OFF_RDONE);
-    const uint32_t s0 = ldcg(a.scratch + OFF_SDONE);
-    const uint32_t rcu0 = dyn_mover ? ldcg(a.scratch + OFF_RCU_DONE) : 0u;
     mask[t] = 0ull;
     if (t == 0) *s_ok = 1u;
 
@@ -474,14 +508,17 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
 
     // 3. Wait for all 48 router blocks (and RCU snapshot for tok > 0 in F_DYNAMIC_MOVER mode).
     if (t == 0) {
-        bool ok = wait_word(a, OFF_RDONE, r0, NR, kRouteErrRdoneTimeout);
+        bool ok = wait_word(a, OFF_RDONE, 0u, NR, kRouteErrRdoneTimeout);
         if (ok && dyn_mover && !first) {
-            ok = wait_word(a, OFF_RCU_DONE, rcu0, 1u, kRouteErrRcuTimeout);
+            ok = wait_word(a, OFF_RCU_DONE, 0u, 1u, kRouteErrRcuTimeout);
         }
         *s_ok = ok ? 1u : 0u;
     }
     __syncthreads();
-    if (*s_ok == 0u) return;
+    if (*s_ok == 0u) {
+        cleanup_on_error(a, first, mega, dyn_mover);
+        return;
+    }
 
     if (dyn_mover && !first) {
         tier_s[t] = static_cast<int32_t>(ldcg(a.scratch + OFF_TIER + t * 4u));
@@ -582,13 +619,16 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
 
         // Wait for all token blocks to publish their Top-8 picks into OFF_SID.
         if (lane == 0 && T > 1) {
-            if (!wait_word(a, OFF_SDONE, s0, static_cast<uint32_t>(T), kRouteErrSdoneTimeout)) {
+            if (!wait_word(a, OFF_SDONE, 0u, static_cast<uint32_t>(T), kRouteErrSdoneTimeout)) {
                 *s_ok = 0u;
             }
         }
     }
     __syncthreads();
-    if (*s_ok == 0u) return;
+    if (*s_ok == 0u) {
+        cleanup_on_error(a, first, mega, dyn_mover);
+        return;
+    }
 
     // 5. Optional sm103_expert_mover predict_ring offload (tok 0 only, lock-free MPSC CAS, ~0.2 us).
     if (first && dyn_mover && a.mover_queue_hdr != nullptr && T <= a.max_predict_rows &&
@@ -699,6 +739,7 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
 
     if (nh + ng > MAX_TILES) {
         if (first && t == 0) record_error(a, kRouteErrTileOverflow);
+        cleanup_on_error(a, first, mega, dyn_mover);
         return;
     }
 
@@ -778,6 +819,26 @@ glm53_route_mega_kernel(const kuiper_route::RouteArgs a) {
         kuiper_route::router(a, sm);
     } else {
         kuiper_route::token(a, sm);
+    }
+
+    // Unified grid-exit epilogue reached by every CTA (normal and early-error paths, strictly after
+    // pdl_wait()): the final exiting CTA resets all four per-launch barrier counters to 0 before
+    // any subsequent launch can pass pdl_wait().
+    __syncthreads();
+    __threadfence();
+    if (threadIdx.x == 0) {
+        uint32_t prev = 0u;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(prev)
+                     : "l"(reinterpret_cast<uint32_t*>(a.scratch + kuiper_route::OFF_DONE_CTAS))
+                     : "memory");
+        if (prev + 1u == static_cast<uint32_t>(kuiper_route::NR + a.T)) {
+            *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_RDONE) = 0u;
+            *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_SDONE) = 0u;
+            *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_RCU_DONE) = 0u;
+            *reinterpret_cast<volatile uint32_t*>(a.scratch + kuiper_route::OFF_DONE_CTAS) = 0u;
+            __threadfence();
+        }
     }
 }
 

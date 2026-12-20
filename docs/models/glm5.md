@@ -42,10 +42,27 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
 - **Prefill (`M > 64`):** Uses a 1-buffer selective TMA prefill stager
   (`ParallaxPrefillStager`) with a Dekker snapshot/exit protocol and direct
   mapped-host fallback when the persistent mover worker is inactive.
-- **Export requirement:** Because `dynamic_mover` allocates its MappedHost
-  control region inside exported `CoreStorage`, default preparation requires
-  `ignition export` (not `ignition debug-serve`). To run `ignition debug-serve`,
-  pass `--tier-placement-json` with `"dynamic_mover": {"enabled": false}`.
+- **Export requirement:** Because both Grace Tier-3 expert backing (~185 GiB
+  MappedHost) and `dynamic_mover` require exported `CoreStorage`, GLM-5 TP1
+  Parallax preparation requires `ignition export` rather than
+  `ignition debug-serve` (any configuration with `dynamic_mover` enabled or
+  Tier-3 Grace experts fails fast with `UsageError` when `core_storage` is
+  absent).
+- **CoreStorage dynamic VA ceilings:** `CoreStorage` reserves all dynamic
+  `STATE_ROWS` and `KV_PAGES` extents inside its 512 GiB upper-half device VA
+  window alongside persistent HBM weights. GLM-5 caps these virtual reservations
+  at **64 GiB** for continuation state rows (`_MAX_STATE_ROW_VA_BYTES`) and
+  **160 GiB** for KV pages (`_MAX_KV_PAGE_VA_BYTES` — `49,765` pages /
+  `3,184,960` tokens at `3,452,160 B/page` with 78 MLA + 21 full indexers, or
+  `49,167` pages / `3,146,688` tokens at `3,494,144 B/page` with default L=78
+  shared-index MTP). Explicit `--pages` values exceeding the 160 GiB CoreStorage
+  VA window fail fast with `UsageError` during preparation.
+- **MegaMoE JIT C++ header overrides (build-time only):** `kuiper_megamoe`
+  auto-discovers DeepGEMM and CUTLASS/CuTe C++ headers from installed packages
+  (`deep_gemm`, `flashinfer`, `cutlass_library`) and standard system include
+  directories when invoking `nvcc`, and honors optional colon-separated
+  `DEEP_GEMM_INCLUDE` / `CUTLASS_INCLUDE` environment variables as build-time
+  header search overrides (no runtime behavior toggles).
 
 ## Speculative decoding
 
@@ -84,14 +101,19 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
 
 - **CPU contract tests:** `pytest tests/recipes/test_glm5_parallax_cpu.py`
 - **SM103 CUDA parity tests:** `pytest tests/recipes/test_glm5_parallax_cuda.py`
-- **Qualification:** Single-GPU TP1 NVIDIA DGX Station GB300 (`SM103`) is
-  verified across Layer-2 CUDA numerical parity
-  (`tests/recipes/test_glm5_parallax_cuda.py`, 9/9) and Layer-3 `ignition export`
-  + native `flare run`:
+- **Qualification:** On single-GPU TP1 NVIDIA DGX Station GB300 (`SM103`),
+  SM103-native DFlash2 is verified end-to-end under strict `allow_pinned=False`
+  transient scoping; default legacy L=78 MTP and `--no-mega-moe` were verified
+  prior to strict transient scoping and remain to be re-qualified alongside the
+  newly added `launch_mega` Layer-2 CUDA test:
+  - Layer-2 CUDA numerical parity (`tests/recipes/test_glm5_parallax_cuda.py`):
+    prior 9 tests passed on GB300; a 10th end-to-end `launch_route` +
+    `launch_mega` / `flare::glm53_nvfp4_megamoe` + simulated mover-swap test is
+    added and pending GB300 re-run.
   - SM103-native DFlash2 (`130 HBM / 126 Grace`, `--max-concurrency 16`,
     `--speculative-graph-budget 64`, including a `7,030`-token chunked-prefill
-    prompt) is verified end-to-end on GB300 under strict `allow_pinned=False`
-    transient scoping.
+    prompt) is verified end-to-end on GB300 via `ignition export` + native
+    `flare run` under strict `allow_pinned=False` transient scoping.
   - Default legacy L=78 MTP (`134 HBM / 122 Grace`, `--max-concurrency 16`) and
     `--no-mega-moe` fallback (`--max-concurrency 15` ceiling at default
     `134 HBM / 122 Grace` placement) were verified end-to-end on GB300 at

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from hyperflare_recipes.components import moe_sm103
+from hyperflare_recipes.components import moe_sm103, three_tier_moe
 from hyperflare_recipes.components.fp8_indexer import (
     norm_rope_and_write_fp8_index_keys,
     rope_index_queries,
@@ -993,3 +993,275 @@ def test_speculative_round_predict_ring_layer_idx_alignment_cuda(tmp_path: Path)
     entry0_hdr = bytes(queue_hdr[_MOVER_PREDICT_RING_OFF : _MOVER_PREDICT_RING_OFF + 16].cpu().tolist())
     recorded_layer = struct.unpack_from("<I", entry0_hdr, 4)[0]
     assert recorded_layer == expected_mover_layer
+
+
+@torch.no_grad()
+def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path):
+    """Layer-2 SM103 test for launch_route + launch_mega & flare::glm53_nvfp4_megamoe across HBM/Grace + mover swaps."""
+    device = _require_sm103()
+    h, inter, num_experts, top_k = (
+        mega_mod.GLM53_HIDDEN,
+        mega_mod.GLM53_INTER,
+        mega_mod.GLM53_EXPERTS,
+        mega_mod.GLM53_TOPK,
+    )
+    rt = mega_mod.Glm53MegaRuntime(
+        device=device,
+        max_tokens=16,
+        build_dir=tmp_path / "kuiper-megamoe",
+    )
+
+    torch.manual_seed(5301)
+    num_active = 8
+    w13_list, s13_list, w2_list, s2_list, g13_list, g2_list = [], [], [], [], [], []
+    up_ref_list, gate_ref_list, down_ref_list = [], [], []
+    for _ in range(num_active):
+        up_bf16 = torch.randn((inter, h), dtype=torch.bfloat16, device=device) * 0.03
+        gate_bf16 = torch.randn((inter, h), dtype=torch.bfloat16, device=device) * 0.03
+        down_bf16 = torch.randn((h, inter), dtype=torch.bfloat16, device=device) * 0.03
+        w13_i, s13_i, w2_i, s2_i, g13_i, g2_i = three_tier_moe.quantize_bf16_expert_2d(
+            up_bf16, gate_bf16, down_bf16
+        )
+        w13_list.append(w13_i)
+        s13_list.append(s13_i)
+        w2_list.append(w2_i)
+        s2_list.append(s2_i)
+        g13_list.append(g13_i)
+        g2_list.append(g2_i)
+
+        w13_deq = three_tier_moe.dequantize_nvfp4_matrix_cpu(w13_i, s13_i, g13_i).float()
+        w2_deq = three_tier_moe.dequantize_nvfp4_matrix_cpu(w2_i, s2_i, g2_i).float()
+        up_ref_list.append(w13_deq[:inter])
+        gate_ref_list.append(w13_deq[inter:])
+        down_ref_list.append(w2_deq)
+
+    w13_all = torch.stack(w13_list, dim=0).contiguous()
+    s13_all = torch.stack(s13_list, dim=0).contiguous()
+    w2_all = torch.stack(w2_list, dim=0).contiguous()
+    s2_all = torch.stack(s2_list, dim=0).contiguous()
+    g13_all = torch.tensor(g13_list, dtype=torch.float32, device=device)
+    g2_all = torch.tensor(g2_list, dtype=torch.float32, device=device)
+    a1_val = 1.25
+    a1_gscale = torch.tensor([a1_val], dtype=torch.float32, device=device)
+    a2_all = torch.linspace(0.8, 1.8, num_active, dtype=torch.float32, device=device)
+
+    # 8 host experts (r0=0..7) and 5 HBM slots (slots 0..3 active for r0=0..3, slot 4 spare).
+    host_trtllm = moe_sm103.prepare_trtllm_nvfp4_experts(
+        w13_all.clone(),
+        s13_all.clone().view(torch.uint8),
+        w2_all.clone(),
+        s2_all.clone().view(torch.uint8),
+        (g13_all, g2_all, torch.full((num_active,), a1_val, dtype=torch.float32, device=device), a2_all),
+        persistent=False,
+    )
+    hbm_trtllm = moe_sm103.prepare_trtllm_nvfp4_experts(
+        torch.cat((w13_all[:4], torch.zeros_like(w13_all[:1])), dim=0).contiguous(),
+        torch.cat((s13_all[:4].view(torch.uint8), torch.zeros_like(s13_all[:1].view(torch.uint8))), dim=0).contiguous(),
+        torch.cat((w2_all[:4], torch.zeros_like(w2_all[:1])), dim=0).contiguous(),
+        torch.cat((s2_all[:4].view(torch.uint8), torch.zeros_like(s2_all[:1].view(torch.uint8))), dim=0).contiguous(),
+        (
+            torch.cat((g13_all[:4], torch.ones((1,), dtype=torch.float32, device=device)), dim=0),
+            torch.cat((g2_all[:4], torch.ones((1,), dtype=torch.float32, device=device)), dim=0),
+            torch.full((5,), a1_val, dtype=torch.float32, device=device),
+            torch.cat((a2_all[:4], torch.ones((1,), dtype=torch.float32, device=device)), dim=0),
+        ),
+        persistent=False,
+    )
+
+    weights_view = mega_mod.MegaWeightsView(
+        rt,
+        w13=hbm_trtllm.w13,
+        s13=hbm_trtllm.w13_scale,
+        w2=hbm_trtllm.w2,
+        s2=hbm_trtllm.w2_scale,
+        output1_scale=hbm_trtllm.output1_scale,
+        output1_gate_scale=hbm_trtllm.output1_gate_scale,
+        output2_scale=hbm_trtllm.output2_scale,
+        host=(
+            host_trtllm.w13,
+            host_trtllm.w13_scale,
+            host_trtllm.w2,
+            host_trtllm.w2_scale,
+            host_trtllm.output1_scale,
+            host_trtllm.output1_gate_scale,
+            host_trtllm.output2_scale,
+        ),
+    )
+
+    # Bias router so every token selects all 8 active experts (4 HBM + 4 Grace).
+    router_w = torch.randn((num_experts, h), dtype=torch.bfloat16, device=device) * 0.02
+    bias = torch.full((num_experts,), -100.0, dtype=torch.float32, device=device)
+    bias[:num_active] = torch.linspace(10.0, 10.7, num_active, dtype=torch.float32, device=device)
+    global_to_r0 = torch.full((num_experts,), -1, dtype=torch.int32, device=device)
+    global_to_r0[:num_active] = torch.arange(num_active, dtype=torch.int32, device=device)
+    live_slot_map = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32, device=device)
+    layer_epoch = torch.zeros((1,), dtype=torch.int32, device=device)
+    error_flag = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    x4 = torch.randn((4, h), dtype=torch.bfloat16, device=device) * 0.5
+    shared4 = torch.randn((4, h), dtype=torch.bfloat16, device=device) * 0.2
+    x16 = torch.randn((16, h), dtype=torch.bfloat16, device=device) * 0.5
+    shared16 = torch.randn((16, h), dtype=torch.bfloat16, device=device) * 0.2
+
+    def _ref_moe(x_in: torch.Tensor, shared_in: torch.Tensor, o2_mult: torch.Tensor) -> torch.Tensor:
+        ids_cpu, w_cpu = mega_mod.reference_glm53_router_cpu(
+            x_in.cpu(), router_w.cpu(), bias.cpu(), route_scale=2.5, top_k=top_k
+        )
+        ids_d = ids_cpu.to(device)
+        w_d = w_cpu.to(device)
+        x_f = x_in.float()
+        acc = torch.zeros_like(x_f)
+        for e_idx in range(num_active):
+            u = x_f @ up_ref_list[e_idx].T
+            g = x_f @ gate_ref_list[e_idx].T
+            down = (torch.nn.functional.silu(g) * u) @ down_ref_list[e_idx].T
+            down = down * float(o2_mult[e_idx].item())
+            match_w = torch.where(ids_d == e_idx, w_d, torch.zeros_like(w_d)).sum(dim=-1, keepdim=True)
+            acc = acc + match_w * down
+        return (acc + shared_in.float()).to(torch.bfloat16)
+
+    ones_mult = torch.ones((num_active,), dtype=torch.float32, device=device)
+    ref4 = _ref_moe(x4, shared4, ones_mult)
+    ref16 = _ref_moe(x16, shared16, ones_mult)
+
+    # 1. Direct launch_route + launch_mega across both HBM and Grace tiles.
+    y_direct = torch.empty_like(x4)
+    rt.launch_route(
+        x=x4,
+        router_w=router_w,
+        correction_bias=bias,
+        a1_gscale=a1_gscale,
+        layer=0,
+        route_scale=2.5,
+        flags=mega_mod.ROUTE_F_MEGA | mega_mod.ROUTE_F_DYNAMIC_MOVER,
+        global_to_r0_map=global_to_r0,
+        live_slot_map=live_slot_map,
+        layer_epoch=layer_epoch,
+        error_flag=error_flag,
+        num_r0_experts=num_active,
+        pdl=True,
+    )
+    rt.launch_mega(
+        weights_view,
+        y_direct,
+        tokens=4,
+        layer=0,
+        shared_out=shared4,
+        error_flag=error_flag,
+        layer_epoch=layer_epoch,
+        lane=4,
+        pdl=True,
+    )
+    torch.cuda.synchronize(device)
+    assert int(error_flag.item()) == 0
+    assert rt.num_tiles.tolist() == [4, 4]
+    assert int(layer_epoch.item()) == 2
+    rel_direct = float(((y_direct.float() - ref4.float()).norm() / ref4.float().norm().clamp_min(1e-6)).item())
+    assert rel_direct < 0.08
+
+    # 2. Repeated back-to-back launches via flare::glm53_nvfp4_megamoe without intervening host syncs
+    #    (exercises OFF_DONE_CTAS reset and PDL serialization across alternating batch sizes).
+    mega_layer = mega_mod.PreparedKuiperMegaLayer(
+        runtime=rt,
+        weights=weights_view,
+        layer_idx=3,
+        moe_step_idx=0,
+        route_scale=2.5,
+        lane_clusters=4,
+        steal=False,
+        num_r0_experts=num_active,
+        max_predict_rows=16,
+    )
+    mega_moe = mega_mod.PreparedKuiperMegaMoE(mega_layer, use_dynamic_mover=True)
+    y_loop_4 = None
+    y_loop_16 = None
+    for step in range(16):
+        if step % 2 == 0:
+            y_loop_4 = mega_moe.forward(
+                x4,
+                router_w,
+                bias,
+                a1_gscale,
+                global_to_r0_map=global_to_r0,
+                live_slot_map=live_slot_map,
+                shared_out=shared4,
+                error_flag=error_flag,
+                layer_epoch=layer_epoch,
+            )
+        else:
+            y_loop_16 = mega_moe.forward(
+                x16,
+                router_w,
+                bias,
+                a1_gscale,
+                global_to_r0_map=global_to_r0,
+                live_slot_map=live_slot_map,
+                shared_out=shared16,
+                error_flag=error_flag,
+                layer_epoch=layer_epoch,
+            )
+    torch.cuda.synchronize(device)
+    assert int(error_flag.item()) == 0
+    assert int(layer_epoch.item()) == 2 + 2 * 16
+    assert y_loop_4 is not None and y_loop_16 is not None
+    torch.testing.assert_close(y_loop_4, y_direct, rtol=0, atol=0)
+    rel16 = float(((y_loop_16.float() - ref16.float()).norm() / ref16.float().norm().clamp_min(1e-6)).item())
+    assert rel16 < 0.08
+
+    # 3. Simulated persistent mover slot + scale swap in place on an already-warm HBM slot (slot 0)
+    #    plus promotion into spare slot 4, verifying L2-coherent scale reads without descriptor rebuild.
+    for dst_slot, src_r0 in ((0, 5), (4, 4)):
+        hbm_trtllm.w13[dst_slot].copy_(host_trtllm.w13[src_r0])
+        hbm_trtllm.w13_scale[dst_slot].copy_(host_trtllm.w13_scale[src_r0])
+        hbm_trtllm.w2[dst_slot].copy_(host_trtllm.w2[src_r0])
+        hbm_trtllm.w2_scale[dst_slot].copy_(host_trtllm.w2_scale[src_r0])
+        hbm_trtllm.output1_scale[dst_slot].copy_(host_trtllm.output1_scale[src_r0])
+        hbm_trtllm.output1_gate_scale[dst_slot].copy_(host_trtllm.output1_gate_scale[src_r0])
+        hbm_trtllm.output2_scale[dst_slot].copy_(host_trtllm.output2_scale[src_r0])
+    live_slot_map[0] = -1  # evict expert 0 to Grace
+    live_slot_map[5] = 0   # promote expert 5 into warm HBM slot 0
+    live_slot_map[4] = 4   # promote expert 4 into spare HBM slot 4
+
+    y_swapped = mega_moe.forward(
+        x4,
+        router_w,
+        bias,
+        a1_gscale,
+        global_to_r0_map=global_to_r0,
+        live_slot_map=live_slot_map,
+        shared_out=shared4,
+        error_flag=error_flag,
+        layer_epoch=layer_epoch,
+    )
+    torch.cuda.synchronize(device)
+    assert int(error_flag.item()) == 0
+    assert rt.num_tiles.tolist() == [5, 3]
+    assert int(layer_epoch.item()) % 2 == 0
+    rel_swapped = float(((y_swapped.float() - ref4.float()).norm() / ref4.float().norm().clamp_min(1e-6)).item())
+    assert rel_swapped < 0.08
+
+    # Mutate warm HBM slot 0's output2_scale in place by 3x and verify L2-coherent updated output.
+    hbm_trtllm.output2_scale[0].mul_(3.0)
+    scaled_mult = ones_mult.clone()
+    scaled_mult[5] = 3.0
+    ref4_scaled = _ref_moe(x4, shared4, scaled_mult)
+    y_rescaled = mega_moe.forward(
+        x4,
+        router_w,
+        bias,
+        a1_gscale,
+        global_to_r0_map=global_to_r0,
+        live_slot_map=live_slot_map,
+        shared_out=shared4,
+        error_flag=error_flag,
+        layer_epoch=layer_epoch,
+    )
+    torch.cuda.synchronize(device)
+    assert int(error_flag.item()) == 0
+    assert int(layer_epoch.item()) % 2 == 0
+    rel_rescaled = float(
+        ((y_rescaled.float() - ref4_scaled.float()).norm() / ref4_scaled.float().norm().clamp_min(1e-6)).item()
+    )
+    assert rel_rescaled < 0.08
+    rel_shift = float(((y_rescaled.float() - y_swapped.float()).norm() / y_swapped.float().norm().clamp_min(1e-6)).item())
+    assert rel_shift > 0.15

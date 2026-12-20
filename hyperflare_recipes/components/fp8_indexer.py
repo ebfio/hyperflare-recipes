@@ -497,6 +497,50 @@ def _rope_index_queries_kernel(
     tl.store(o_base + 64 + tl.arange(0, 64), tail)
 
 
+def _tensor_storage_byte_range(tensor: torch.Tensor) -> tuple[int, int] | None:
+    """Return half-open absolute byte range ``(start, end)`` covered by ``tensor``, or ``None`` if empty."""
+    if tensor.numel() == 0:
+        return None
+    base_ptr = int(tensor.untyped_storage().data_ptr())
+    if base_ptr == 0:
+        return None
+    esize = int(tensor.element_size())
+    offset_elems = int(tensor.storage_offset())
+    min_delta = 0
+    max_delta = 0
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        extent = (int(size) - 1) * int(stride)
+        if extent < 0:
+            min_delta += extent
+        else:
+            max_delta += extent
+    return (
+        base_ptr + (offset_elems + min_delta) * esize,
+        base_ptr + (offset_elems + max_delta + 1) * esize,
+    )
+
+
+def _validate_distinct_out(out: torch.Tensor, src: torch.Tensor, *, fn_name: str) -> None:
+    """Validate that ``out`` matches ``src`` shape/dtype/device, is inner-contiguous, and does not overlap."""
+    if out.shape != src.shape:
+        raise ValueError(f"{fn_name} out shape {tuple(out.shape)} must match input shape {tuple(src.shape)}")
+    if out.dtype != src.dtype:
+        raise ValueError(f"{fn_name} out dtype {out.dtype} must match input dtype {src.dtype}")
+    if out.device != src.device:
+        raise ValueError(f"{fn_name} out device {out.device} must match input device {src.device}")
+    if out.ndim > 0 and out.stride(-1) != 1:
+        raise ValueError(f"{fn_name} requires inner-contiguous out (stride(-1) == 1), got {out.stride(-1)}")
+    if out is src:
+        raise ValueError(f"{fn_name} does not support in-place aliasing (out must not overlap input storage)")
+    try:
+        src_span = _tensor_storage_byte_range(src)
+        out_span = _tensor_storage_byte_range(out)
+    except RuntimeError:
+        return
+    if src_span is not None and out_span is not None and src_span[0] < out_span[1] and out_span[0] < src_span[1]:
+        raise ValueError(f"{fn_name} does not support in-place aliasing (out must not overlap input storage)")
+
+
 def rope_index_queries(
     queries: torch.Tensor,
     positions: torch.Tensor,
@@ -509,8 +553,8 @@ def rope_index_queries(
     rows, heads, width = queries.shape
     if (heads, width) != (GLM_DSA_INDEX_HEADS, GLM_DSA_INDEX_DIM):
         raise ValueError(f"GlmMoeDsa index queries require [rows, 32, 128], got {tuple(queries.shape)}")
-    if out is not None and out.data_ptr() == queries.data_ptr():
-        raise ValueError("rope_index_queries does not support in-place aliasing (out must be distinct from queries)")
+    if out is not None:
+        _validate_distinct_out(out, queries, fn_name="rope_index_queries")
     if queries.device.type != "cuda":
         from .glm_nsa_mla_sm103 import apply_interleaved_rope_reference
 
@@ -557,8 +601,8 @@ def norm_rope_and_write_fp8_index_keys(
     rows, width = raw_keys.shape
     if width != GLM_DSA_INDEX_DIM:
         raise ValueError(f"GlmMoeDsa index keys require width 128, got {width}")
-    if out is not None and out.data_ptr() == raw_keys.data_ptr():
-        raise ValueError("norm_rope_and_write_fp8_index_keys does not support in-place aliasing")
+    if out is not None:
+        _validate_distinct_out(out, raw_keys, fn_name="norm_rope_and_write_fp8_index_keys")
     if raw_keys.device.type != "cuda":
         from .glm_nsa_mla_sm103 import apply_interleaved_rope_reference
 

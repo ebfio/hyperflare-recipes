@@ -2529,3 +2529,394 @@ def test_glm5_speculative_round_bad_draft_masks_inactive_rows():
         page_capacity=8,
     )
     assert flags == [0.0, 1.0, 1.0, 0.0]
+
+
+def test_kuiper_megamoe_coresidency_abi_and_cuda_source_contracts():
+    """Verify Blocker 1/2 & Simplify 1 contracts: SM co-residency, 184B MegaArgs, barrier reset, L2-coherent scales."""
+    # SM co-residency guard: requires even_sms >= route_nr + max_tokens (48 + 64 = 112 by default).
+    assert mega_mod.GLM53_ROUTE_NR == 48
+    assert mega_mod.validate_route_coresidency_sms(152, max_tokens=64) == 152
+    assert mega_mod.validate_route_coresidency_sms(113, max_tokens=64) == 112
+    assert mega_mod.validate_route_coresidency_sms(56, max_tokens=8) == 56
+    with pytest.raises(ValueError, match="co-residency"):
+        mega_mod.validate_route_coresidency_sms(111, max_tokens=64)
+    with pytest.raises(ValueError, match="co-residency"):
+        mega_mod.validate_route_coresidency_sms(48, max_tokens=64)
+    with pytest.raises(ValueError, match=">= 4 even"):
+        mega_mod.validate_route_coresidency_sms(2, max_tokens=8)
+
+    # Dead RTX done-word proxy removed from MegaArgs ABI and Python API.
+    mega_fields = [name for name, _ in mega_mod.MegaArgs._fields_]
+    assert not ({"extra", "extra_done", "frame_index", "frame_bytes", "stamps", "rtx_timeout_ns"} & set(mega_fields))
+    assert "wait_timeout_ns" in mega_fields
+    assert ctypes.sizeof(mega_mod.MegaArgs) == 184
+    assert ctypes.sizeof(mega_mod.MegaOut) == 88
+    assert ctypes.sizeof(mega_mod.RouteArgs) == 248
+    assert not hasattr(mega_mod, "ERR_RTX_DONE_TIMEOUT")
+    launch_mega_params = inspect.signature(mega_mod.Glm53MegaRuntime.launch_mega).parameters
+    assert "extra_override" not in launch_mega_params
+    assert "extra_done_override" not in launch_mega_params
+    assert "wait_timeout_ns" in launch_mega_params
+    assert "wait_timeout_ns" in mega_mod.PreparedKuiperMegaLayer.__dataclass_fields__
+
+    # Verify CUDA source contracts for Blocker 1, Blocker 2, and Simplify 1.
+    route_src = (mega_mod.HERE / "glm53_route_mega.cu").read_text()
+    mega_src = (mega_mod.HERE / "sm100_glm53_nvfp4_mega.cuh").read_text()
+    assert "OFF_DONE_CTAS" in route_src
+    assert "cleanup_on_error(" in route_src
+    assert "r0 = ldcg(" not in route_src
+    assert "s0 = ldcg(" not in route_src
+    assert "rcu0 =" not in route_src
+    assert "wait_word(a, OFF_RDONE, 0u, NR" in route_src
+    assert "wait_word(a, OFF_RCU_DONE, 0u, 1u" in route_src
+    assert "wait_word(a, OFF_SDONE, 0u, static_cast<uint32_t>(T)" in route_src
+
+    assert "static_assert(sizeof(MegaArgs) == 184" in mega_src
+    assert "ld_l2_s32(" in mega_src
+    assert "ld_l2_f32(" in mega_src
+    assert "ld.global.cg.s32" in mega_src
+    assert "ld.global.cg.f32" in mega_src
+    assert "__ldg(args.row_pick" not in mega_src
+    assert "watch_done_word" not in mega_src
+    assert "kSeenWord" not in mega_src
+    assert "kErrRtxDoneTimeout" not in mega_src
+
+
+def test_glm5_debug_serve_tier3_fail_fast_and_explicit_pages_va_validation(tmp_path: Path, monkeypatch):
+    """Verify SF2 (debug-serve Tier-3/mover & CUDA host_allocator fail-fast) and SF4 (160 GiB --pages cap)."""
+    from hyperflare_recipes.recipes.glm5 import bootstrap as glm5_bootstrap
+
+    # SF4 helper: exact 160 GiB CoreStorage KV-page VA ceilings.
+    gb300_mem = 256 << 30
+    glm5_bootstrap._validate_explicit_kv_pages(49_765, total_mem=gb300_mem, pbytes=3_452_160)
+    with pytest.raises(UsageError, match="160 GiB"):
+        glm5_bootstrap._validate_explicit_kv_pages(49_766, total_mem=gb300_mem, pbytes=3_452_160)
+    glm5_bootstrap._validate_explicit_kv_pages(49_167, total_mem=gb300_mem, pbytes=3_494_144)
+    with pytest.raises(UsageError, match="160 GiB"):
+        glm5_bootstrap._validate_explicit_kv_pages(49_168, total_mem=gb300_mem, pbytes=3_494_144)
+
+    # SF2: prepare_rank rejects core_storage=None when Tier-3 Grace experts are present, even with dynamic_mover=False.
+    cfg = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "num_hidden_layers": 4,
+            "first_k_dense_replace": 3,
+            "num_nextn_predict_layers": 0,
+        }
+    )
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(metadata_path=tmp_path, shards=()),
+    )
+    monkeypatch.setattr(Glm5Config, "load", classmethod(lambda cls, _p: cfg))
+
+    for placement_dict in (
+        {"default": {"counts": [134, 0, 122]}, "dynamic_mover": {"enabled": False}},
+        {"default": {"counts": [134, 0, 122]}, "dynamic_mover": {"enabled": True}},
+    ):
+        prep_cfg = glm5_bootstrap.PreparationConfig(
+            parameters=Glm5Parameters(
+                max_concurrency=1,
+                prefill_chunk=64,
+                speculation=None,
+                tier_placement_json=json.dumps(placement_dict),
+            ),
+            devices=(0,),
+            context=256,
+            pages=4,
+            chat_template={"text": "", "sha256": "0" * 64},
+        )
+        with pytest.raises(UsageError, match="CoreStorage"):
+            glm5_bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, progress=None, core_storage=None)
+
+    # SF2: Grace builders refuse host_allocator=None on CUDA devices (no silent HBM OOM fallback).
+    fake_cold = SimpleNamespace(
+        w13=torch.zeros((2, 8, 8), dtype=torch.uint8),
+        w13_scale=torch.zeros((2, 8, 2), dtype=torch.uint8),
+        w2=torch.zeros((2, 8, 4), dtype=torch.uint8),
+        w2_scale=torch.zeros((2, 8, 1), dtype=torch.uint8),
+        input_global_scale=torch.ones((1,), dtype=torch.float32),
+        output1_scale=torch.ones((2,), dtype=torch.float32),
+        output1_gate_scale=torch.ones((2,), dtype=torch.float32),
+        output2_scale=torch.ones((2,), dtype=torch.float32),
+        gate_alpha=torch.ones((2,), dtype=torch.float32),
+    )
+    with pytest.raises(ValueError, match="host_allocator"):
+        three_tier_moe.build_grace_trtllm_nvfp4_experts_from_parts(
+            cold_trtllm=fake_cold,
+            host_allocator=None,
+            layer_name="layer3",
+            device=torch.device("cuda", 0),
+        )
+
+    import types
+
+    fake_cute_utils = types.ModuleType("flashinfer.cute_dsl.utils")
+    fake_cute_utils.convert_sf_to_mma_layout = lambda t, **_kw: t
+    fake_cute_dsl = types.ModuleType("flashinfer.cute_dsl")
+    fake_cute_dsl.__path__ = []
+    fake_cute_dsl.utils = fake_cute_utils
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl", fake_cute_dsl)
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.utils", fake_cute_utils)
+    monkeypatch.setattr(
+        moe_sm103,
+        "prepare_cute_w4a16_experts",
+        lambda w13, s13, w2, s2, w13_g, w2_g, **_kw: moe_sm103.CuteW4A16Experts(
+            w13=w13,
+            w13_scale=s13,
+            w13_alpha=w13_g,
+            w2=w2,
+            w2_scale=s2,
+            w2_alpha=w2_g,
+            scale_storage=(s13, s2),
+            swiglu_limit=None,
+        ),
+    )
+    with pytest.raises(ValueError, match="host_allocator"):
+        three_tier_moe.build_grace_cute_w4a16_experts(
+            torch.zeros((2, 256, 32), dtype=torch.uint8),
+            torch.zeros((2, 256, 4), dtype=torch.uint8),
+            torch.zeros((2, 64, 64), dtype=torch.uint8),
+            torch.zeros((2, 64, 8), dtype=torch.uint8),
+            (torch.ones((2,)), torch.ones((2,)), torch.ones((2,)), torch.ones((2,))),
+            host_allocator=None,
+            layer_name="layer78",
+            device=torch.device("cuda", 0),
+        )
+
+    # SF4: prepare_rank rejects explicit --pages exceeding 160 GiB CoreStorage VA ceiling before ContinuationPool.allocate.
+    class _DummyStorage:
+        host_allocate = staticmethod(lambda *a, **kw: SimpleNamespace(device_view=torch.zeros((1,), dtype=torch.uint8)))
+
+        @contextmanager
+        def transient(self, *, allow_pinned: bool = False):
+            del allow_pinned
+            yield
+
+    cfg_full = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "num_hidden_layers": 78,
+            "first_k_dense_replace": 3,
+            "num_nextn_predict_layers": 1,
+        }
+    )
+    monkeypatch.setattr(Glm5Config, "load", classmethod(lambda cls, _p: cfg_full))
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "mem_get_info", lambda _d: (gb300_mem // 2, gb300_mem))
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "load_rank0_weights",
+        lambda *a, **kw: SimpleNamespace(layers=(), mtp=None, draft=None, head=torch.zeros((1, 1)), allocated_bytes=0),
+    )
+    monkeypatch.setattr(glm5_bootstrap, "release_unused", lambda: None)
+    oversized_cfg = glm5_bootstrap.PreparationConfig(
+        parameters=Glm5Parameters(
+            max_concurrency=1,
+            prefill_chunk=64,
+            speculation=None,
+            tier_placement_json=json.dumps({"default": {"counts": [256, 0, 0]}, "dynamic_mover": {"enabled": False}}),
+        ),
+        devices=(0,),
+        context=256,
+        pages=50_000,
+        chat_template={"text": "", "sha256": "0" * 64},
+    )
+    with pytest.raises(UsageError, match="KV-page VA ceiling"):
+        glm5_bootstrap.prepare_rank(tmp_path, oversized_cfg, rank=0, group=None, progress=None, core_storage=_DummyStorage())
+
+
+def test_parallax_stager_stage_in_flight_latch_order_and_no_unused_snap_buffers(monkeypatch):
+    """Verify SF3 (stage_in_flight latched before _parallax_mark_pred_cold_kernel, balanced +1/-1) & Simplify 2."""
+    from hyperflare_recipes.components import sm103_expert_mover
+
+    stager = ParallaxPrefillStager(
+        max_staged_rows=4,
+        hidden_size=64,
+        intermediate_size=64,
+        max_r0_experts=8,
+        max_host_experts=6,
+        device=torch.device("cpu"),
+    )
+    assert not hasattr(stager, "_snap_cold_ids")
+    assert not hasattr(stager, "_snap_cold_map")
+    assert not hasattr(stager, "_snap_cold_count")
+
+    # Verify mover_kernels.cu exposes launch_stage_in_flight_latch and guards optional cold compaction.
+    mover_cu = (Path(sm103_expert_mover.__file__).resolve().parent / "sm103_mover_kernel" / "mover_kernels.cu").read_text()
+    assert "sm103_stage_in_flight_latch_kernel" in mover_cu
+    assert 'm.def("launch_stage_in_flight_latch"' in mover_cu
+    assert "out_cold_ids != nullptr && out_cold_map != nullptr && out_cold_count != nullptr" in mover_cu
+
+    # Verify flare::kuiper_prefill_snapshot accepts None for optional cold outputs under FakeTensorMode.
+    with FakeTensorMode():
+        torch.ops.flare.kuiper_prefill_snapshot(
+            torch.empty((8,), dtype=torch.int32),
+            torch.empty((1,), dtype=torch.int32),
+            torch.empty((0,), dtype=torch.uint8),
+            torch.empty((8,), dtype=torch.int32),
+            None,
+            None,
+            None,
+            0,
+            0,
+            1,
+        )
+
+    # Spy CUDA call sequence across pre-attn prefetch -> delta remap -> exit+wait for both use_pre_attn modes.
+    events: list[tuple[str, object]] = []
+
+    class _SpyBinding:
+        def launch_stage_in_flight_latch(self, qhdr):
+            events.append(("latch", int(qhdr.numel())))
+
+        def launch_selective_stage_request(self, qhdr, layer_idx, *args, **kwargs):
+            del qhdr, args, kwargs
+            events.append(("stage_req", int(layer_idx)))
+
+        def launch_kuiper_prefill_snapshot(self, live, ep, qhdr, snap, c_ids, c_map, c_cnt, n_host, max_c):
+            del live, ep, snap
+            events.append(("snapshot", int(qhdr.numel()), c_ids, c_map, c_cnt, n_host, max_c))
+
+        def launch_kuiper_prefill_exit(self, ep, qhdr):
+            del ep
+            events.append(("exit", int(qhdr.numel())))
+
+        def launch_wait_stage_complete(self, qhdr, req_seq):
+            del qhdr
+            events.append(("wait_stage", id(req_seq)))
+
+    class _SpyKernel:
+        def __init__(self, name: str):
+            self.name = name
+
+        def __getitem__(self, _grid):
+            def _launch(*_a, **_kw):
+                events.append((self.name, None))
+            return _launch
+
+    class _FakeCudaTensor:
+        device = SimpleNamespace(type="cuda")
+
+        def __init__(self, n: int):
+            self._n = n
+
+        def numel(self) -> int:
+            return self._n
+
+    spy_binding = _SpyBinding()
+    binding_handle = register_mover_binding(spy_binding)
+    try:
+        qhdr = torch.zeros((QUEUE_HEADER_BYTES,), dtype=torch.uint8)
+        dyn = three_tier_moe.KuiperDynamicTier(
+            global_to_r0_map=torch.arange(8, dtype=torch.int32),
+            live_slot_map=torch.tensor([0, 1, -1, -1, -1, -1, 2, 3], dtype=torch.int32),
+            slot_owner=torch.tensor([0, 1, 6, 7], dtype=torch.int32),
+            layer_epoch=torch.zeros((1,), dtype=torch.int32),
+            host_scalars=torch.ones((6, 4), dtype=torch.float32),
+            host_planes=(torch.zeros((6, 16), dtype=torch.uint8),) * 4,
+            plane_row_bytes=(16, 16, 16, 16),
+            num_r0_experts=8,
+            num_hbm_slots=4,
+            num_host_experts=6,
+            max_cold=4,
+            mover_layer_idx=0,
+            mover_binding_handle=binding_handle,
+            queue_header=qhdr,
+        )
+        stager.register_layer(3, SimpleNamespace(grace_preformatted_trtllm=True, trtllm=object()), dyn)
+        stager.device = SimpleNamespace(type="cuda")
+
+        monkeypatch.setattr(three_tier_moe, "_parallax_mark_pred_cold_kernel", _SpyKernel("mark_pred"))
+        monkeypatch.setattr(three_tier_moe, "_parallax_compact_pred_list_kernel", _SpyKernel("compact_pred"))
+        monkeypatch.setattr(three_tier_moe, "_parallax_mark_and_split_hbm_kernel", _SpyKernel("mark_split"))
+        monkeypatch.setattr(three_tier_moe, "_parallax_compact_delta_and_scalars_kernel", _SpyKernel("compact_delta"))
+        monkeypatch.setattr(three_tier_moe, "_parallax_remap_cold_routes_kernel", _SpyKernel("remap_cold"))
+        monkeypatch.setattr(
+            three_tier_moe.torch,
+            "empty",
+            lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.uint8)),
+        )
+
+        # Case 1: use_pre_attn=True -> latch before mark_pred; snapshot gets empty qhdr (0) + None cold outputs; exit gets full qhdr.
+        stager.do_pre_attn_prefetch(3, _FakeCudaTensor(64), 8)
+        stager.do_delta_and_remap(
+            3, _FakeCudaTensor(64), None, None, None, None, None, 8, use_pre_attn=True
+        )
+        stager.do_exit_hbm_and_wait_stage(3, use_pre_attn=True)
+        names = [e[0] for e in events]
+        assert names.index("latch") < names.index("mark_pred")
+        snap_ev = next(e for e in events if e[0] == "snapshot")
+        assert snap_ev == ("snapshot", 0, None, None, None, 0, 0)
+        assert ("latch", QUEUE_HEADER_BYTES) in events
+        assert ("exit", QUEUE_HEADER_BYTES) in events
+
+        # Case 2: use_pre_attn=False -> no pre-attn latch; snapshot gets full qhdr + None cold outputs; exit gets full qhdr.
+        events.clear()
+        stager.do_delta_and_remap(
+            3, _FakeCudaTensor(64), None, None, None, None, None, 8, use_pre_attn=False
+        )
+        stager.do_exit_hbm_and_wait_stage(3, use_pre_attn=False)
+        assert all(e[0] != "latch" for e in events)
+        snap_ev2 = next(e for e in events if e[0] == "snapshot")
+        assert snap_ev2 == ("snapshot", QUEUE_HEADER_BYTES, None, None, None, 0, 0)
+        assert ("exit", QUEUE_HEADER_BYTES) in events
+    finally:
+        release_mover_binding(binding_handle)
+
+
+def test_fp8_indexer_out_validation_overlap_shape_dtype_device_stride():
+    """Verify Nit 1: rope_index_queries and norm_rope_and_write_fp8_index_keys validate out strictly."""
+    inv_freq = compute_glm_dsa_inv_freq(device="cpu")
+    positions = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    q_buf = torch.randn((8, 32, 128), dtype=torch.bfloat16)
+    q = q_buf[:4]
+
+    # Overlapping storage view with distinct data_ptr() must be rejected.
+    with pytest.raises(ValueError, match="in-place aliasing"):
+        rope_index_queries(q, positions, inv_freq, out=q_buf[2:6])
+    # Disjoint slice of the same underlying storage is accepted.
+    q_disjoint = q_buf[4:8]
+    assert rope_index_queries(q, positions, inv_freq, out=q_disjoint) is q_disjoint
+    # Wrong shape, dtype, device, and inner stride != 1 must be rejected.
+    with pytest.raises(ValueError, match="shape"):
+        rope_index_queries(q, positions, inv_freq, out=torch.empty((3, 32, 128), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="dtype"):
+        rope_index_queries(q, positions, inv_freq, out=torch.empty((4, 32, 128), dtype=torch.float32))
+    with pytest.raises(ValueError, match="device"):
+        rope_index_queries(q, positions, inv_freq, out=torch.empty((4, 32, 128), dtype=torch.bfloat16, device="meta"))
+    with pytest.raises(ValueError, match="stride\\(-1\\) == 1"):
+        rope_index_queries(q, positions, inv_freq, out=torch.empty((4, 32, 128, 2), dtype=torch.bfloat16).select(-1, 0))
+
+    k_buf = torch.randn((8, 128), dtype=torch.bfloat16)
+    raw_k = k_buf[:4]
+    w = torch.ones((128,), dtype=torch.bfloat16)
+    b = torch.zeros((128,), dtype=torch.bfloat16)
+    slots = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    cache = torch.zeros((1, 64 * 132), dtype=torch.uint8)
+
+    with pytest.raises(ValueError, match="in-place aliasing"):
+        norm_rope_and_write_fp8_index_keys(raw_k, w, b, 1e-6, positions, inv_freq, slots, cache, out=k_buf[2:6])
+    k_disjoint = k_buf[4:8]
+    assert norm_rope_and_write_fp8_index_keys(raw_k, w, b, 1e-6, positions, inv_freq, slots, cache, out=k_disjoint) is k_disjoint
+    with pytest.raises(ValueError, match="shape"):
+        norm_rope_and_write_fp8_index_keys(
+            raw_k, w, b, 1e-6, positions, inv_freq, slots, cache, out=torch.empty((3, 128), dtype=torch.bfloat16)
+        )
+    with pytest.raises(ValueError, match="dtype"):
+        norm_rope_and_write_fp8_index_keys(
+            raw_k, w, b, 1e-6, positions, inv_freq, slots, cache, out=torch.empty((4, 128), dtype=torch.float32)
+        )
+    with pytest.raises(ValueError, match="device"):
+        norm_rope_and_write_fp8_index_keys(
+            raw_k, w, b, 1e-6, positions, inv_freq, slots, cache,
+            out=torch.empty((4, 128), dtype=torch.bfloat16, device="meta"),
+        )
+    with pytest.raises(ValueError, match="stride\\(-1\\) == 1"):
+        norm_rope_and_write_fp8_index_keys(
+            raw_k, w, b, 1e-6, positions, inv_freq, slots, cache,
+            out=torch.empty((4, 128, 2), dtype=torch.bfloat16).select(-1, 0),
+        )

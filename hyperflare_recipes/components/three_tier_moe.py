@@ -1034,6 +1034,11 @@ def build_grace_cute_w4a16_experts(
     if host_allocator is not None:
         region = host_allocator(f"{layer_name}.grace_experts", (total_bytes,), torch.uint8)
         buf = region.device_view
+    elif torch.device(device).type == "cuda":
+        raise ValueError(
+            f"{layer_name}: Grace Tier-3 expert backing on CUDA requires a CoreStorage host_allocator "
+            "(refusing to fall back to GPU HBM allocation)"
+        )
     else:
         buf = persistent_empty((total_bytes,), dtype=torch.uint8, device=device)
 
@@ -1149,6 +1154,11 @@ def build_grace_trtllm_nvfp4_experts_from_parts(
     if host_allocator is not None:
         region = host_allocator(f"{layer_name}.grace_trtllm_experts", (total_bytes,), torch.uint8)
         buf = region.device_view
+    elif torch.device(device).type == "cuda":
+        raise ValueError(
+            f"{layer_name}: Grace Tier-3 expert backing on CUDA requires a CoreStorage host_allocator "
+            "(refusing to fall back to GPU HBM allocation)"
+        )
     else:
         buf = persistent_empty((total_bytes,), dtype=torch.uint8, device=device)
 
@@ -1457,10 +1467,6 @@ class ParallaxPrefillStager:
         self.pred_req_seq = torch.zeros((1,), dtype=torch.int32, device=self.device)
         self.delta_req_seq = torch.zeros((1,), dtype=torch.int32, device=self.device)
         self.live_snapshot = torch.full((max(1, self.max_r0_experts),), -1, dtype=torch.int32, device=self.device)
-        # Unused dummy outputs required by launch_kuiper_prefill_snapshot signature when taking Dekker snapshot
-        self._snap_cold_ids = torch.zeros((max(1, self.max_staged_rows),), dtype=torch.int32, device=self.device)
-        self._snap_cold_map = torch.full((max(1, self.max_host_experts),), -1, dtype=torch.int32, device=self.device)
-        self._snap_cold_count = torch.zeros((1,), dtype=torch.int32, device=self.device)
         self.order_token = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
         self.layers: dict[int, tuple[GraceTier3Experts, KuiperDynamicTier]] = {}
@@ -1506,9 +1512,6 @@ class ParallaxPrefillStager:
             self.pred_req_seq,
             self.delta_req_seq,
             self.live_snapshot,
-            self._snap_cold_ids,
-            self._snap_cold_map,
-            self._snap_cold_count,
             self.order_token,
         )
         return tuple(
@@ -1553,6 +1556,16 @@ class ParallaxPrefillStager:
             self.pred_count[0] = cnt
             return
 
+        # Latch stage_in_flight BEFORE scanning live_slot_map so background decode swaps pause
+        # before _parallax_mark_pred_cold_kernel runs (eliminating the pre-attention swap window).
+        # Balanced by launch_kuiper_prefill_exit in do_exit_hbm_and_wait_stage.
+        binding = None
+        if dyn.mover_binding_handle > 0 and dyn.queue_header is not None:
+            from hyperflare_recipes.components.sm103_expert_mover import _resolve_mover_binding
+
+            binding = _resolve_mover_binding(dyn.mover_binding_handle)
+            binding.launch_stage_in_flight_latch(dyn.queue_header)
+
         total = int(pred_ids.numel())
         block = 256
         _parallax_mark_pred_cold_kernel[(triton.cdiv(total, block),)](
@@ -1579,10 +1592,8 @@ class ParallaxPrefillStager:
             BLOCK_E=block_e,
             num_warps=4,
         )
-        if dyn.mover_binding_handle > 0 and dyn.queue_header is not None:
-            from hyperflare_recipes.components.sm103_expert_mover import _resolve_mover_binding
-
-            _resolve_mover_binding(dyn.mover_binding_handle).launch_selective_stage_request(
+        if binding is not None:
+            binding.launch_selective_stage_request(
                 dyn.queue_header,
                 int(dyn.mover_layer_idx),
                 self.w13,
@@ -1622,20 +1633,27 @@ class ParallaxPrefillStager:
             self.pred_req_seq.zero_()
 
         # 1. Enter Dekker RCU and snapshot live_slot_map (pauses background decode swaps).
+        #    When use_pre_attn=True, stage_in_flight was already latched in do_pre_attn_prefetch
+        #    before _parallax_mark_pred_cold_kernel, so pass an empty queue_header here to keep
+        #    stage_in_flight +1/-1 balanced with do_exit_hbm_and_wait_stage.
         if ids.device.type == "cuda" and dyn.mover_binding_handle > 0:
             from hyperflare_recipes.components.sm103_expert_mover import _resolve_mover_binding
 
-            qhdr = dyn.queue_header if dyn.queue_header is not None else torch.empty((0,), dtype=torch.uint8, device=self.device)
+            qhdr = (
+                dyn.queue_header
+                if (not use_pre_attn and dyn.queue_header is not None)
+                else torch.empty((0,), dtype=torch.uint8, device=self.device)
+            )
             _resolve_mover_binding(dyn.mover_binding_handle).launch_kuiper_prefill_snapshot(
                 dyn.live_slot_map,
                 dyn.layer_epoch,
                 qhdr,
                 self.live_snapshot,
-                self._snap_cold_ids,
-                self._snap_cold_map,
-                self._snap_cold_count,
-                int(dyn.num_host_experts),
-                int(self.max_staged_rows),
+                None,
+                None,
+                None,
+                0,
+                0,
             )
         else:
             self.live_snapshot[: dyn.num_r0_experts].copy_(dyn.live_slot_map)

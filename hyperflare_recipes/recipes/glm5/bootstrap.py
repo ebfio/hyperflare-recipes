@@ -114,6 +114,17 @@ def _dynamic_va_limits(
     return max_cache_pages, max_state_rows
 
 
+def _validate_explicit_kv_pages(requested_pages: int, *, total_mem: int, pbytes: int) -> None:
+    """Fail fast when explicit `--pages` exceeds the 160 GiB CoreStorage KV-page VA ceiling."""
+    max_page_bytes = min(int(total_mem), _MAX_KV_PAGE_VA_BYTES)
+    max_va_pages = max_page_bytes // int(pbytes)
+    if int(requested_pages) > max_va_pages:
+        raise UsageError(
+            f"requested --pages {int(requested_pages)} exceeds the GLM-5 CoreStorage KV-page VA ceiling "
+            f"({max_va_pages} pages / {max_page_bytes / (1 << 30):.0f} GiB at {int(pbytes):,} B/page)"
+        )
+
+
 def _default_parameters() -> Glm5Parameters:
     return replace(RECIPE.parameters, max_concurrency=4, speculation=None)
 
@@ -382,11 +393,10 @@ def prepare_rank(
         }
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
-    if dm_cfg.enabled and core_storage is None:
+    if core_storage is None and (dm_cfg.enabled or placement.total_tier3_experts > 0):
         raise UsageError(
-            "GLM-5 TP1 Parallax dynamic mover requires exported CoreStorage (MappedHost control region); "
-            "run `ignition export` instead of `ignition debug-serve`, or pass --tier-placement-json with "
-            "'dynamic_mover': {'enabled': false}"
+            "GLM-5 TP1 Parallax Tier-3 Grace C2C weights and dynamic_mover require exported CoreStorage "
+            "(MappedHost backing); run `ignition export` instead of `ignition debug-serve`"
         )
 
     # -----------------------------------------------------------------------
@@ -505,6 +515,8 @@ def prepare_rank(
             draft_config=model_cfg.draft,
         )
         total_mem = torch.cuda.mem_get_info(device)[1]
+        if core_storage is not None and config.pages is not None:
+            _validate_explicit_kv_pages(config.pages, total_mem=total_mem, pbytes=pbytes)
         max_cache_pages, max_state_rows = _dynamic_va_limits(
             total_mem,
             pages=pages,

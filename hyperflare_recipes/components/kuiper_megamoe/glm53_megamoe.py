@@ -10,7 +10,7 @@ SM103 Parallax stack (`ignition export` + `flare run`, zero vLLM dependency).
 
 Key features:
   * Explicit configuration via `Glm5Parameters` / `PreparedKuiperMegaLayer` (`mega_moe`,
-    `mega_lane_clusters`, `mega_steal`, `rtx_timeout_ns`, `trap_on_timeout`)
+    `mega_lane_clusters`, `mega_steal`, `wait_timeout_ns`, `trap_on_timeout`)
     with no hidden environment-variable switches.
   * Zero duplicate weight copy: encodes TMA descriptors directly over HyperFlare's existing
     TRT-LLM `MajorK` + `R128c4` HBM weights (`TrtllmNvfp4Experts`) and mapped Grace C2C weights.
@@ -53,6 +53,7 @@ GLM53_BLOCK_N = 128
 GLM53_BLOCK_K = 128
 GLM53_MAX_TILES = 288  # exact worst-case bound for M<=64, top_k=8, E<=256, MT=16 is 272 <= 288
 GLM53_TASK_COUNTS_WORDS = 192
+GLM53_ROUTE_NR = 48  # 6 K-groups x 8 expert tiles (matches kuiper_route::NR)
 
 # Tier codes matching glm53_route_mega.cu
 TIER_HBM = 0
@@ -71,7 +72,6 @@ MEGA_F_STEAL = 1 << 0
 MEGA_F_TRAP_ON_TIMEOUT = 1 << 1
 
 # Error flag bits across MegaMoE & Route kernels
-ERR_RTX_DONE_TIMEOUT = 1 << 0
 ERR_L1_WAIT_TIMEOUT = 1 << 1
 ERR_L2_WAIT_TIMEOUT = 1 << 2
 ERR_BAD_LANE_CONFIG = 1 << 3
@@ -83,7 +83,7 @@ ERR_ROUTE_TILE_OVERFLOW = 1 << 11
 # Explicit default runtime settings (configured through Glm5Parameters / PreparedKuiperMegaLayer).
 DEFAULT_MEGA_LANE = 4
 DEFAULT_MEGA_STEAL = False
-DEFAULT_MEGA_RTX_TIMEOUT_MS = 10000
+DEFAULT_MEGA_WAIT_TIMEOUT_MS = 10000
 DEFAULT_MEGA_TRAP_ON_TIMEOUT = False
 
 # Compile flags (SM103a/SM100a, no FMA contraction so exact rounding matches reference)
@@ -157,19 +157,14 @@ class MegaArgs(ctypes.Structure):
         ("l2_acts", ctypes.c_void_p),
         ("l2_sf", ctypes.c_void_p),
         ("down", ctypes.c_void_p),
-        ("extra", ctypes.c_void_p),
-        ("extra_done", ctypes.c_void_p),
         ("shared_out", ctypes.c_void_p),
-        ("frame_index", ctypes.c_void_p),
-        ("frame_bytes", ctypes.c_uint64),
         ("error_flag", ctypes.c_void_p),
         ("layer_epoch", ctypes.c_void_p),
-        ("rtx_timeout_ns", ctypes.c_uint64),
+        ("wait_timeout_ns", ctypes.c_uint64),
         ("num_tokens", ctypes.c_uint32),
         ("lane_clusters", ctypes.c_uint32),
         ("flags", ctypes.c_uint32),
         ("reserved", ctypes.c_uint32),
-        ("stamps", ctypes.c_void_p),
     ]
 
 
@@ -220,6 +215,29 @@ class RouteArgs(ctypes.Structure):
         ("route_scale", ctypes.c_float),
         ("flags", ctypes.c_uint32),
     ]
+
+
+def validate_route_coresidency_sms(
+    compute_sms: int,
+    *,
+    route_nr: int = GLM53_ROUTE_NR,
+    max_tokens: int = GLM53_MAX_TOKENS,
+) -> int:
+    """Validate that available even compute SMs guarantee full CTA co-residency for `glm53_route_mega`.
+
+    `glm53_route_mega_kernel` launches `route_nr + T` CTAs (up to 1 CTA/SM at 192 KiB SMEM) with
+    cross-CTA barriers (`OFF_RDONE`, `OFF_RCU_DONE`, `OFF_SDONE`), requiring `even_sms >= route_nr + max_tokens`.
+    """
+    even_sms = int(compute_sms) - (int(compute_sms) & 1)
+    required = int(route_nr) + int(max_tokens)
+    if even_sms < 4:
+        raise ValueError(f"Glm53MegaRuntime requires >= 4 even compute SMs, got {even_sms}")
+    if even_sms < required:
+        raise ValueError(
+            f"Glm53MegaRuntime requires >= {required} even compute SMs for full route CTA co-residency "
+            f"(route_nr={route_nr} + max_tokens={max_tokens}), got {even_sms}"
+        )
+    return even_sms
 
 
 # ---- Pure-CPU Reference & Verification Math Helpers (used by CPU pytest & GPU gate) -------------------------
@@ -847,8 +865,7 @@ class Glm53MegaRuntime:
             else:
                 ctx_sms = _query_active_context_sms(dev_ord)
                 raw_sms = ctx_sms if ctx_sms is not None else props.multi_processor_count
-            self.sms = raw_sms - (raw_sms & 1)
-            assert self.sms >= 4, f"Glm53MegaRuntime requires >= 4 even SMs, got {self.sms}"
+            self.sms = validate_route_coresidency_sms(raw_sms, route_nr=GLM53_ROUTE_NR, max_tokens=max_tokens)
             arch = _detect_sm10x_arch(self.device)
 
             # 1. Build & load sm100_glm53_nvfp4_mega cubin
@@ -937,6 +954,7 @@ class Glm53MegaRuntime:
             self.route_w_smem = int(rv[5])
             self.route_rowb = int(rv[6])
             assert rv[7] == max_tiles, f"glm53_route_mega.cu max_tiles ABI mismatch: cuda={rv[7]} py={max_tiles}"
+            validate_route_coresidency_sms(self.sms, route_nr=self.route_nr, max_tokens=max_tokens)
 
             aligned_max_tokens = ((max_tokens + 7) // 8) * 8
             max_route_smem = self.route_w_smem + aligned_max_tokens * self.route_rowb
@@ -1076,21 +1094,12 @@ class Glm53MegaRuntime:
         lane: int = DEFAULT_MEGA_LANE,
         steal: bool = DEFAULT_MEGA_STEAL,
         trap_on_timeout: bool = DEFAULT_MEGA_TRAP_ON_TIMEOUT,
-        rtx_timeout_ns: int = DEFAULT_MEGA_RTX_TIMEOUT_MS * 1_000_000,
+        wait_timeout_ns: int = DEFAULT_MEGA_WAIT_TIMEOUT_MS * 1_000_000,
         pdl: bool = True,
-        extra_override: torch.Tensor | None = None,
-        extra_done_override: torch.Tensor | None = None,
     ) -> None:
         del layer
         assert y.dtype == torch.bfloat16 and y.is_contiguous() and y.shape == (tokens, self.H)
         assert 1 <= lane < self.sms // 2
-        if extra_override is not None:
-            extra_ptr = extra_override.data_ptr()
-            done_ptr = 0 if extra_done_override is None else extra_done_override.data_ptr()
-            fbytes = 0
-            fidx_ptr = 0
-        else:
-            extra_ptr, done_ptr, fbytes, fidx_ptr = 0, 0, 0, 0
 
         mflags = (MEGA_F_STEAL if steal else 0) | (MEGA_F_TRAP_ON_TIMEOUT if trap_on_timeout else 0)
         margs = MegaArgs(
@@ -1111,19 +1120,14 @@ class Glm53MegaRuntime:
             l2_acts=self.l2_acts.data_ptr(),
             l2_sf=self.l2_sf.data_ptr(),
             down=self.down.data_ptr(),
-            extra=extra_ptr,
-            extra_done=done_ptr,
             shared_out=0 if shared_out is None else shared_out.data_ptr(),
-            frame_index=fidx_ptr,
-            frame_bytes=fbytes,
             error_flag=0 if error_flag is None else error_flag.data_ptr(),
             layer_epoch=0 if layer_epoch is None else layer_epoch.data_ptr(),
-            rtx_timeout_ns=int(rtx_timeout_ns),
+            wait_timeout_ns=int(wait_timeout_ns),
             num_tokens=int(tokens),
             lane_clusters=int(lane),
             flags=int(mflags),
             reserved=0,
-            stamps=0,
         )
         y_ptr = ctypes.c_void_p(y.data_ptr())
         maps = (
@@ -1181,7 +1185,7 @@ class PreparedKuiperMegaLayer:
     route_scale: float = 2.5
     lane_clusters: int = DEFAULT_MEGA_LANE
     steal: bool = DEFAULT_MEGA_STEAL
-    rtx_timeout_ns: int = DEFAULT_MEGA_RTX_TIMEOUT_MS * 1_000_000
+    wait_timeout_ns: int = DEFAULT_MEGA_WAIT_TIMEOUT_MS * 1_000_000
     trap_on_timeout: bool = DEFAULT_MEGA_TRAP_ON_TIMEOUT
     num_r0_experts: int = GLM53_EXPERTS
     max_predict_rows: int = GLM53_MAX_TOKENS
@@ -1268,7 +1272,7 @@ if torch is not None:
             padding=padding_u8,
             num_r0_experts=bound.num_r0_experts,
             max_predict_rows=bound.max_predict_rows,
-            wait_timeout_ns=bound.rtx_timeout_ns,
+            wait_timeout_ns=bound.wait_timeout_ns,
             pdl=True,
         )
         rt.launch_mega(
@@ -1282,7 +1286,7 @@ if torch is not None:
             lane=bound.lane_clusters,
             steal=bound.steal,
             trap_on_timeout=bound.trap_on_timeout,
-            rtx_timeout_ns=bound.rtx_timeout_ns,
+            wait_timeout_ns=bound.wait_timeout_ns,
             pdl=True,
         )
         return y

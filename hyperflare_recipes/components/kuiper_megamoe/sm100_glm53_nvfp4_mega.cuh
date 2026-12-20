@@ -29,16 +29,13 @@
 //          Tier-3 host tiles [num_tiles[0], num_tiles[0]+num_tiles[1]) with kNumPipelineStages=9,
 //          then join remaining HBM tiles. Optional kMegaSteal lets idle HBM clusters help finish
 //          straggler Grace tiles once their own queue is drained.
-//   4. Host->GPU done-word proxy + FP32 weighted combine + optional shared-expert fusion:
-//        * Idle non-leader warps (warps 2 & 3 of the first kNumDoneWatchClusters clusters) watch
-//          the RTX persistent peer's MappedHost done word (.sys acquire) and proxy it into GPU
-//          memory (kSeenWord), preventing PCIe/C2C polling contention from slowing Grace TMA reads.
-//        * Combine warps sum gamma[tok, slot] * float(down[tok, slot]) + rtx_partial_fp32[tok]
-//          (+ optional shared_out_bf16[tok]) in FP32 with a single final BF16 rounding.
+//   4. FP32 weighted combine + optional shared-expert fusion:
+//        * Combine warps sum gamma[tok, slot] * float(down[tok, slot]) (+ optional
+//          shared_out_bf16[tok]) in FP32 with a single final BF16 rounding.
 //   5. Bounded non-hanging timeout + RCU epoch integration:
-//        * RTX done-word and internal tile waits enforce rtx_timeout_ns via %globaltimer; on
-//          timeout, records fault bits into MegaArgs.error_flag (.sys release) and sets kSeenWord=2
-//          so all CTAs exit gracefully without hanging (optional kMegaTrapOnTimeout for crash-fast).
+//        * Internal tile handoff waits enforce wait_timeout_ns via %globaltimer; on timeout,
+//          records fault bits into MegaArgs.error_flag (.sys release) so all CTAs exit gracefully
+//          without hanging (optional kMegaTrapOnTimeout for crash-fast).
 //        * Optional MegaArgs.layer_epoch pointer closes the SM103 8-SM dynamic mover's Dekker/RCU
 //          epoch automatically when the last CTA completes GEMM (zero extra kernel launch).
 
@@ -100,7 +97,6 @@ constexpr uint32_t kMegaSteal = 1u << 0;          // idle HBM clusters steal rem
 constexpr uint32_t kMegaTrapOnTimeout = 1u << 1;  // trap after recording error_flag on timeout (default: clean exit)
 
 // MegaArgs.error_flag bit definitions (written with st/atom release.sys on fault)
-constexpr uint32_t kErrRtxDoneTimeout = 1u << 0;
 constexpr uint32_t kErrL1WaitTimeout = 1u << 1;
 constexpr uint32_t kErrL2WaitTimeout = 1u << 2;
 constexpr uint32_t kErrBadLaneConfig = 1u << 3;
@@ -111,12 +107,11 @@ constexpr uint32_t kCtrHbmL2 = 32u;
 constexpr uint32_t kCtrCombine = 64u;
 constexpr uint32_t kCtrHostL1 = 96u;
 constexpr uint32_t kCtrHostL2 = 128u;
-constexpr uint32_t kSeenWord = 144u;        // 0=waiting, 1=RTX done, 2=RTX timeout fault
 constexpr uint32_t kGemmDoneCtaWord = 160u; // CTA arrival counter for RCU layer_epoch exit
 constexpr uint32_t kTaskCountsWords = 192u;
 
 // Per-call launch arguments passed by value to sm100_glm53_nvfp4_mega_impl.
-// All pointers are device-accessible (MappedHost device views for extra, extra_done, error_flag).
+// All pointers are device-accessible (MappedHost device view for error_flag).
 struct MegaArgs {
     // Dynamic two-part task table written by glm53_route_mega.cu:
     //   tiles [0, num_tiles[0])                  -> Tier-1 HBM slots (tile_expert = live HBM slot)
@@ -126,7 +121,7 @@ struct MegaArgs {
     const int32_t* num_tiles;
 
     // Zeroed per call by glm53_route_mega.cu:
-    //   task_counts[192]: claim counters (0, 32, 64, 96, 128), kSeenWord (144), kGemmDoneCtaWord (160).
+    //   task_counts[192]: claim counters (0, 32, 64, 96, 128), kGemmDoneCtaWord (160).
     //   tile_words[2 * tiles]:
     //     [2 * t + 0] bits 0..(kNumL1BlockNs-1): finished GEMM 1 blocks (each block already quantized into l2_acts/l2_sf)
     //     [2 * t + 1] bits 0..(kNumL2BlockNs-1): finished GEMM 2 blocks (48 bits for GLM-5.3 H=6144; 64 bits for Ergo H=8192)
@@ -135,7 +130,7 @@ struct MegaArgs {
 
     // Routing metadata:
     //   row_pick[tiles * BLOCK_M]: pick index (token * topk + slot) for each layout row
-    //   src2dst[tokens * topk]:    layout row of (token, slot) in HBM/Grace, or -1 if RTX / masked
+    //   src2dst[tokens * topk]:    layout row of (token, slot) in HBM/Grace, or -1 if masked
     //   slot_gammas[tokens * topk]: FP32 routing weight for (token, slot), applied in FP32 combine
     const int32_t* row_pick;
     const int32_t* src2dst;
@@ -160,43 +155,24 @@ struct MegaArgs {
     uint8_t* l2_sf;
     nv_bfloat16* down;
 
-    // Cross-tier & residual fusion:
-    //   extra:       RTX persistent peer FP32 partial [tokens, H] in MappedHost for frame 0 (or null)
-    //   extra_done:  RTX per-layer completion word (uint32 in MappedHost for frame 0, zeroed by route; or null)
+    // Residual / shared-expert fusion:
     //   shared_out:  optional BF16 shared-expert output [tokens, H] fused into combine (or null)
-    //   frame_index: optional device uint32[1] (Flare double-buffered frame counter); when non-null,
-    //                extra and extra_done advance by (*frame_index & 1u) * frame_bytes at replay time!
-    const float* extra;
-    const uint32_t* extra_done;
     const nv_bfloat16* shared_out;
-    const uint32_t* frame_index;
-    uint64_t frame_bytes;
 
     // Safety & SM103 dynamic mover RCU integration:
-    //   error_flag:  uint32* (MappedHost or device; set via release.sys on timeout/fault, or null)
-    //   layer_epoch: uint32* (SM103 dynamic mover RCU epoch; incremented by last CTA exiting GEMM, or null)
-    //   rtx_timeout_ns: bounded wait timeout in nanoseconds (0 => default 10s)
+    //   error_flag:      uint32* (MappedHost or device; set via release.sys on timeout/fault, or null)
+    //   layer_epoch:     uint32* (SM103 dynamic mover RCU epoch; incremented by last CTA exiting GEMM, or null)
+    //   wait_timeout_ns: bounded internal wait timeout in nanoseconds (0 => default 10s)
     uint32_t* error_flag;
     uint32_t* layer_epoch;
-    uint64_t rtx_timeout_ns;
+    uint64_t wait_timeout_ns;
 
     uint32_t num_tokens;
     uint32_t lane_clusters;
     uint32_t flags;
     uint32_t reserved;
-
-    // Optional diagnostics (null in production)
-    uint64_t* stamps;
 };
-
-#ifdef KUIPER_MEGA_STAMPS
-#define KUIPER_MEGA_STAMP(k, cond) \
-    do { if (args.stamps != nullptr and (cond)) args.stamps[blockIdx.x * 32 + (k)] = static_cast<uint64_t>(clock64()); } while (0)
-#define KUIPER_MEGA_FIRST(k) (args.stamps != nullptr and args.stamps[blockIdx.x * 32 + (k)] == 0)
-#else
-#define KUIPER_MEGA_STAMP(k, cond) do {} while (0)
-#define KUIPER_MEGA_FIRST(k) false
-#endif
+static_assert(sizeof(MegaArgs) == 184, "MegaArgs ABI size mismatch");
 
 enum class BlockPhase : uint32_t { None = 0, Linear1 = 1, Linear2 = 2 };
 
@@ -239,27 +215,6 @@ CUTLASS_DEVICE uint32_t ld_relaxed_gpu(const uint32_t* ptr) {
     return ret;
 }
 
-CUTLASS_DEVICE uint32_t ld_acquire_gpu(const uint32_t* ptr) {
-    uint32_t ret;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
-    return ret;
-}
-
-CUTLASS_DEVICE uint32_t ld_acquire_sys(const uint32_t* ptr) {
-    uint32_t ret;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
-    return ret;
-}
-
-CUTLASS_DEVICE float4 ld_relaxed_sys_f4(const float* ptr) {
-    float4 v;
-    asm volatile("ld.relaxed.sys.global.v4.f32 {%0, %1, %2, %3}, [%4];"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(ptr)
-                 : "memory");
-    return v;
-}
-
 CUTLASS_DEVICE void publish_bit(uint64_t* ptr, const uint64_t& bit) {
 #ifdef KUIPER_MEGA_FENCED_RELEASE
     asm volatile("red.release.gpu.global.or.b64 [%0], %1;" :: "l"(ptr), "l"(bit) : "memory");
@@ -274,6 +229,18 @@ CUTLASS_DEVICE void fence_proxy_async_global() {
 
 CUTLASS_DEVICE uint4 ld_l2(const void* ptr) {
     return __ldcg(reinterpret_cast<const uint4*>(ptr));
+}
+
+CUTLASS_DEVICE int32_t ld_l2_s32(const int32_t* ptr) {
+    int32_t ret;
+    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
+    return ret;
+}
+
+CUTLASS_DEVICE float ld_l2_f32(const float* ptr) {
+    float ret;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(ret) : "l"(ptr) : "memory");
+    return ret;
 }
 
 CUTLASS_DEVICE void record_error_sys(const MegaArgs& args, uint32_t err_bits) {
@@ -294,7 +261,7 @@ template <typename pred_t>
 CUTLASS_DEVICE bool spin_until_bounded(const MegaArgs& args, uint32_t err_code, const pred_t& pred) {
     if (pred())
         return true;
-    const uint64_t timeout_ns = args.rtx_timeout_ns != 0ULL ? args.rtx_timeout_ns : kDefaultTimeoutNs;
+    const uint64_t timeout_ns = args.wait_timeout_ns != 0ULL ? args.wait_timeout_ns : kDefaultTimeoutNs;
     const uint64_t t0 = globaltimer_ns();
     uint32_t spins = 0u;
     while (not pred()) {
@@ -309,108 +276,6 @@ CUTLASS_DEVICE bool spin_until_bounded(const MegaArgs& args, uint32_t err_code, 
         }
     }
     return true;
-}
-
-// Host->GPU RTX done-word proxy (same architecture as chronarion/ink2, upgraded with non-hanging error_flag).
-// Watching the MappedHost word from only kNumDoneWatchClusters * 2 warps prevents PCIe/C2C polling
-// contention from throttling Grace NVLink-C2C TMA streams on the remaining CTAs.
-#ifndef KUIPER_MEGA_WATCH_CLUSTERS
-#define KUIPER_MEGA_WATCH_CLUSTERS 4
-#endif
-constexpr uint32_t kNumDoneWatchClusters = KUIPER_MEGA_WATCH_CLUSTERS;
-
-CUTLASS_DEVICE uint64_t active_frame_offset(const MegaArgs& args) {
-    if (args.frame_index == nullptr or args.frame_bytes == 0ULL)
-        return 0ULL;
-    const uint32_t f = ld_relaxed_gpu(args.frame_index) & 1u;
-    return static_cast<uint64_t>(f) * args.frame_bytes;
-}
-
-CUTLASS_DEVICE const uint32_t* active_extra_done(const MegaArgs& args) {
-    if (args.extra_done == nullptr)
-        return nullptr;
-    return reinterpret_cast<const uint32_t*>(
-        reinterpret_cast<const uint8_t*>(args.extra_done) + active_frame_offset(args));
-}
-
-CUTLASS_DEVICE const float* active_extra(const MegaArgs& args) {
-    if (args.extra == nullptr)
-        return nullptr;
-    return reinterpret_cast<const float*>(
-        reinterpret_cast<const uint8_t*>(args.extra) + active_frame_offset(args));
-}
-
-CUTLASS_DEVICE void watch_done_word(const MegaArgs& args, const uint32_t& lane_idx) {
-#ifndef KUIPER_MEGA_DIRECT_DONE
-    if (lane_idx == 0u) {
-        const uint32_t* done_ptr = active_extra_done(args);
-        if (done_ptr == nullptr)
-            return;
-        uint32_t* seen = args.task_counts + kSeenWord;
-        const uint64_t timeout_ns = args.rtx_timeout_ns != 0ULL ? args.rtx_timeout_ns : kDefaultTimeoutNs;
-        const uint64_t t0 = globaltimer_ns();
-        uint32_t spins = 0u;
-        while (true) {
-            if (ld_acquire_sys(done_ptr) != 0u) {
-                asm volatile("red.release.gpu.global.or.b32 [%0], 1;" :: "l"(seen) : "memory");
-                return;
-            }
-            if (ld_relaxed_gpu(seen) != 0u) {
-                return;
-            }
-            ++spins;
-            if ((spins & 255u) == 0u) {
-                if (globaltimer_ns() - t0 > timeout_ns or spins >= (1u << KUIPER_MEGA_SPIN_LOG2)) {
-                    record_error_sys(args, kErrRtxDoneTimeout | (static_cast<uint32_t>(blockIdx.x) << 16));
-                    asm volatile("red.release.gpu.global.or.b32 [%0], 2;" :: "l"(seen) : "memory");
-                    if ((args.flags & kMegaTrapOnTimeout) != 0u)
-                        asm volatile("trap;");
-                    return;
-                }
-            }
-        }
-    }
-#endif
-}
-
-// Returns 0 (not ready), 1 (RTX done), or >=2 (timeout fault).
-CUTLASS_DEVICE uint32_t poll_done_word_state(const MegaArgs& args) {
-#ifndef KUIPER_MEGA_DIRECT_DONE
-    return ld_acquire_gpu(args.task_counts + kSeenWord);
-#else
-    const uint32_t* done_ptr = active_extra_done(args);
-    return (done_ptr == nullptr or ld_acquire_sys(done_ptr) != 0u) ? 1u : 0u;
-#endif
-}
-
-// Warp-uniform bounded wait on RTX done proxy. Returns true if RTX partial is ready (state==1),
-// false if timed out (error_flag already recorded; caller skips reading uninitialized extra).
-CUTLASS_DEVICE bool wait_done_word_warp(const MegaArgs& args, const uint32_t& lane_idx) {
-    uint32_t st = 0u;
-    if (lane_idx == 0u) {
-        st = poll_done_word_state(args);
-        if (st == 0u) {
-            const uint64_t timeout_ns = args.rtx_timeout_ns != 0ULL ? args.rtx_timeout_ns : kDefaultTimeoutNs;
-            const uint64_t t0 = globaltimer_ns();
-            uint32_t spins = 0u;
-            while ((st = poll_done_word_state(args)) == 0u) {
-                ++spins;
-                if ((spins & 255u) == 0u) {
-                    if (globaltimer_ns() - t0 > timeout_ns or spins >= (1u << KUIPER_MEGA_SPIN_LOG2)) {
-                        record_error_sys(args, kErrRtxDoneTimeout | (static_cast<uint32_t>(blockIdx.x) << 16));
-                        asm volatile("red.release.gpu.global.or.b32 [%0], 2;"
-                                     :: "l"(args.task_counts + kSeenWord) : "memory");
-                        if ((args.flags & kMegaTrapOnTimeout) != 0u)
-                            asm volatile("trap;");
-                        st = 2u;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    st = __shfl_sync(0xffffffffu, st, 0);
-    return (st & 1u) != 0u;
 }
 
 // ---- Two-stage cluster task queue (leader scheduling warp -> cluster consumer warps) ------------------------
@@ -628,8 +493,6 @@ sm100_glm53_nvfp4_mega_impl(
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
     const uint32_t lane_idx = ptx::get_lane_idx();
 
-    KUIPER_MEGA_STAMP(0, warp_idx == 0 and lane_idx == 0);
-
     // Prefetch TMA descriptors while waiting for cluster sync & PDL dependency.
     if (warp_idx == 0) {
         cute::prefetch_tma_descriptor(&tensor_map_l1_acts);
@@ -676,11 +539,9 @@ sm100_glm53_nvfp4_mega_impl(
         Allocator().allocate(kNumTmemCols, &shared_storage.tmem_ptr_in_smem);
     }
     cute::cluster_sync();
-    KUIPER_MEGA_STAMP(1, warp_idx == 0 and lane_idx == 0);
 
     // Wait for glm53_route_mega to finish writing the dynamic task table & quantized inputs.
     cudaGridDependencySynchronize();
-    KUIPER_MEGA_STAMP(2, warp_idx == 0 and lane_idx == 0);
 
     TaskQueue queue(
         shared_storage.task_info_full_barriers,
@@ -834,7 +695,7 @@ sm100_glm53_nvfp4_mega_impl(
             }
         }
     } else if (warp_idx == 2) {
-        // ---- Warp 2: Leader CTA issues 2-CTA block-scaled tcgen05 MMAs; non-leader watches RTX done word ----
+        // ---- Warp 2: Leader CTA issues 2-CTA block-scaled tcgen05 MMAs ----
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         if (is_leader_cta) {
@@ -920,11 +781,9 @@ sm100_glm53_nvfp4_mega_impl(
                 const uint32_t accum_phase_idx = ((current_iter_idx - 1u) / kNumEpilogueStages) & 1u;
                 shared_storage.tmem_empty_barriers[(current_iter_idx - 1u) % kNumEpilogueStages].wait(accum_phase_idx);
             }
-        } else if (args.extra_done != nullptr and sm_idx / 2 < kNumDoneWatchClusters) {
-            watch_done_word(args, lane_idx);
         }
     } else if (warp_idx == 3) {
-        // ---- Warp 3: Leader CTA persistent two-part scheduler; non-leader watches RTX done word ----
+        // ---- Warp 3: Leader CTA persistent two-part scheduler ----
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         if (is_leader_cta) {
@@ -1010,8 +869,6 @@ sm100_glm53_nvfp4_mega_impl(
             none.block_phase = BlockPhase::None;
             none.expert_idx = none.n_cluster_idx = none.tile_idx = none.valid_m = none.shape_n = none.shape_k = none.is_host = 0;
             queue.publish(none, lane_idx);
-        } else if (args.extra_done != nullptr and sm_idx / 2 < kNumDoneWatchClusters) {
-            watch_done_word(args, lane_idx);
         }
     } else {
         // ---- Warps 4..11 (2 epilogue warpgroups): GEMM1 inline SwiGLU+NVFP4, GEMM2 down, and FP32 combine ----
@@ -1047,15 +904,24 @@ sm100_glm53_nvfp4_mega_impl(
             const uint32_t expert_idx = task_info.expert_idx;
 
             // Prefetch per-expert scales and per-row picks while UMMA is running.
+            // HBM per-slot scale arrays are mutated concurrently by the 8-SM persistent mover
+            // (and row_pick is produced per launch), so use L2-coherent ld.global.cg;
+            // immutable Grace host scale arrays keep __ldg.
             const uint32_t row_pick_v = wg_row_valid
-                ? static_cast<uint32_t>(__ldg(args.row_pick + m_idx + wg_start_m + lane_idx))
+                ? static_cast<uint32_t>(ld_l2_s32(args.row_pick + m_idx + wg_start_m + lane_idx))
                 : 0u;
             float o1_gate_scale = 0.0f, o1_up_scale = 0.0f, o2_scale = 0.0f;
             if (is_l1) {
-                o1_gate_scale = __ldg((is_host ? args.output1_gate_scale_host : args.output1_gate_scale) + expert_idx);
-                o1_up_scale = __ldg((is_host ? args.output1_scale_host : args.output1_scale) + expert_idx);
+                o1_gate_scale = is_host
+                    ? __ldg(args.output1_gate_scale_host + expert_idx)
+                    : ld_l2_f32(args.output1_gate_scale + expert_idx);
+                o1_up_scale = is_host
+                    ? __ldg(args.output1_scale_host + expert_idx)
+                    : ld_l2_f32(args.output1_scale + expert_idx);
             } else {
-                o2_scale = __ldg((is_host ? args.output2_scale_host : args.output2_scale) + expert_idx);
+                o2_scale = is_host
+                    ? __ldg(args.output2_scale_host + expert_idx)
+                    : ld_l2_f32(args.output2_scale + expert_idx);
             }
 
             shared_storage.tmem_full_barriers[accum_stage_idx].wait(accum_phase);
@@ -1235,7 +1101,7 @@ sm100_glm53_nvfp4_mega_impl(
         if (epilogue_warp_idx == 0)
             Allocator().free(0, kNumTmemCols);
 
-        // ---- Combine: FP32 weighted sum over HBM/Grace slots + RTX FP32 partial (+ optional shared_out) ----
+        // ---- Combine: FP32 weighted sum over HBM/Grace slots (+ optional shared_out) ----
         constexpr uint32_t kNumCombineChunks = Config::kNumCombineChunks;
         const uint32_t num_units = args.num_tokens * kNumCombineChunks;
         uint32_t* unit_counter = args.task_counts + kCtrCombine;
@@ -1244,9 +1110,6 @@ sm100_glm53_nvfp4_mega_impl(
         bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
         uint32_t unit = ptx::ld_shared(&shared_storage.combine_base) + epilogue_warp_idx;
 
-        bool extra_ready = (args.extra_done == nullptr);
-        bool extra_failed = false;
-
         while (unit < num_units) {
             const uint32_t token_idx = unit / kNumCombineChunks;
             const uint32_t chunk_idx = unit - token_idx * kNumCombineChunks;
@@ -1254,38 +1117,6 @@ sm100_glm53_nvfp4_mega_impl(
 
             const int32_t stored_row = lane_idx < kNumTopk ? args.src2dst[token_idx * kNumTopk + lane_idx] : -1;
             const float slot_gamma = lane_idx < kNumTopk ? args.slot_gammas[token_idx * kNumTopk + lane_idx] : 0.0f;
-
-            const float* extra_base = active_extra(args);
-            const auto load_extra = [&](float* ev) {
-                const float* extra_src = extra_base + static_cast<uint64_t>(token_idx) * kHidden + col;
-                float4 e0, e1;
-                if (args.extra_done != nullptr) {
-                    e0 = ld_relaxed_sys_f4(extra_src);
-                    e1 = ld_relaxed_sys_f4(extra_src + 4);
-                } else {
-                    e0 = reinterpret_cast<const float4*>(extra_src)[0];
-                    e1 = reinterpret_cast<const float4*>(extra_src)[1];
-                }
-                ev[0] = e0.x; ev[1] = e0.y; ev[2] = e0.z; ev[3] = e0.w;
-                ev[4] = e1.x; ev[5] = e1.y; ev[6] = e1.z; ev[7] = e1.w;
-            };
-
-            float ev[8];
-            bool have_extra = false;
-            if (args.extra != nullptr and not extra_failed) {
-                if (not extra_ready) {
-                    const uint32_t st = __shfl_sync(0xffffffffu, poll_done_word_state(args), 0);
-                    if ((st & 1u) != 0u) {
-                        extra_ready = true;
-                    } else if ((st & 2u) != 0u) {
-                        extra_failed = true;
-                    }
-                }
-                if (extra_ready) {
-                    load_extra(ev);
-                    have_extra = true;
-                }
-            }
 
             // Wait for both GEMM 2 N-blocks of this 256-col chunk across all active HBM/Grace slots of token_idx.
             const uint64_t need = 3ull << (2 * chunk_idx);
@@ -1321,23 +1152,6 @@ sm100_glm53_nvfp4_mega_impl(
                 }
             }
 
-            if (args.extra != nullptr and not extra_failed) {
-                if (not have_extra) {
-                    if (wait_done_word_warp(args, lane_idx)) {
-                        extra_ready = true;
-                        load_extra(ev);
-                        have_extra = true;
-                    } else {
-                        extra_failed = true;
-                    }
-                }
-                if (have_extra) {
-                    #pragma unroll
-                    for (uint32_t v = 0; v < 8; ++v)
-                        acc[v] = __fadd_rn(acc[v], ev[v]);
-                }
-            }
-
             if (args.shared_out != nullptr) {
                 const uint4 sh = *reinterpret_cast<const uint4*>(
                     args.shared_out + static_cast<uint64_t>(token_idx) * kHidden + col);
@@ -1363,7 +1177,6 @@ sm100_glm53_nvfp4_mega_impl(
                 next = ptx::atomic_add(unit_counter, 1u);
             unit = __shfl_sync(0xffffffffu, next, 0);
         }
-        KUIPER_MEGA_STAMP(10, epilogue_warp_idx == 0 and lane_idx == 0);
     }
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)
