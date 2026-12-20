@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import os
 import pickle
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -15,13 +18,22 @@ from types import MappingProxyType, ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from hyperflare_recipes.components.expert_placement import ExpertPlacement
+from hyperflare_recipes.components.expert_placement import ExpertPlacement, PrefillExpertStaging
 from hyperflare_recipes.components.megamoe import MegaMoeGeometry
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata
+from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters,
+    ExpertScaleCompressionParameters,
+)
 from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
 from hyperflare_recipes.recipes.deepseek41 import contract as ds_contract
 from hyperflare_recipes.recipes.deepseek41 import reference_experts as ref_experts_mod
-from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+from hyperflare_recipes.recipes.deepseek41.recipe import (
+    RECIPE,
+    DeepSeek41Checkpoint,
+    DeepSeek41Parameters,
+    _SM103_PLANNING_MODEL,
+)
 from hyperflare_recipes.recipes.deepseek41.reference_experts import ReferenceExperts
 from hyperflare_recipes.recipes.deepseek41.reference_metadata import (
     ReferenceDecodeMetadata,
@@ -37,14 +49,24 @@ from hyperflare_recipes.recipes.deepseek41.reference_model import (
 from hyperflare_recipes.recipes.deepseek41.reference_speculation import (
     ReferenceSpeculation,
 )
-from hyperflare_recipes.recipes.deepseek41.sm103 import SM103Config
+from hyperflare_recipes.recipes.deepseek41.sm103 import (
+    DynamicExpertMoverConfig,
+    SM103Config,
+    _reference_cache_costs,
+)
 from hyperflare_recipes.recipes.deepseek41.steering import (
     SteeringSidecar,
     steer_attention,
     steer_shared_expert,
 )
+from hyperflare_recipes.recipes.deepseek41.tp3_policy import EMBED_TOKENS_BYTES
+from ignition import planning
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    PromptLogprobsParameters,
+)
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.rebuild_manifest import declared_views
 from safetensors.torch import save_file
@@ -796,3 +818,427 @@ def test_extract_steered_shared_experts_and_sm103_contract_binding(tmp_path: Pat
         input_buffers = {inp["buffer"] for inp in by_name[name]["inputs"]}
         assert "steering_scales" in input_buffers
     assert "steering_scales" not in {inp["buffer"] for inp in by_name["snapshot4"]["inputs"]}
+
+
+def _write_gb300_sm103_json(
+    path: Path,
+    *,
+    include_draft: bool = True,
+    context: int | None = 1_048_576,
+    host_embed_tokens: bool = False,
+    with_mover: bool = True,
+    with_staging: bool = True,
+) -> tuple[Path, SM103Config]:
+    """Write a realistic GB300 single-GPU placement JSON matching largekvc 384/296/294 shape."""
+    placements: list[tuple[str, ExpertPlacement]] = [
+        ("layers.0.ffn", ExpertPlacement(384, (), tuple(range(384)))),
+    ]
+    for i in range(1, 40):
+        hbm_count = 296 if i < 20 else 294
+        # Mirror dynamic-mover overlap layout: 216 host rows covering all cold experts plus hot mirror.
+        hbm = tuple(range(hbm_count))
+        host = tuple(range(384 - 216, 384))
+        placements.append((f"layers.{i}.ffn", ExpertPlacement(384, host, hbm)))
+    if include_draft:
+        for i in range(3):
+            placements.append((f"mtp.{i}.ffn", ExpertPlacement(128, (), tuple(range(128)))))
+    cfg = SM103Config(
+        placements=tuple(placements),
+        host_lane_clusters=4,
+        prefill_staging=PrefillExpertStaging(min_rows=1024, min_cold_experts=8) if with_staging else None,
+        execution="reference",
+        context=context,
+        dynamic_mover=DynamicExpertMoverConfig(
+            worker_sm_count=8,
+            spare_slots=1,
+            queue_capacity=1024,
+            decay_shift=6,
+            promote_threshold=256,
+            min_age_steps=96,
+            interval_steps=12,
+            cooldown_steps=16,
+            max_enqueues=1,
+            max_predict_rows=128,
+        )
+        if with_mover
+        else None,
+        host_embed_tokens=host_embed_tokens,
+    )
+    path.write_text(json.dumps(cfg.to_dict()))
+    return path, cfg
+
+
+def test_sm103_preparation_parameter_plans_gb300_with_steering_sidecar(tmp_path: Path) -> None:
+    sm103_path, sm103_cfg = _write_gb300_sm103_json(tmp_path / "sm103-gb300.json")
+    sidecar = _write_sidecar(tmp_path / "steer.safetensors", hidden_size=5120, layers=(4, 20))
+    gb300 = planning.Gpu(0, "GB300", "GPU-gb300", 256 << 30, 250 << 30, (10, 3))
+
+    params = replace(
+        RECIPE.parameters,
+        sm103_preparation=str(sm103_path),
+        steering_sidecar=str(sidecar),
+    )
+    plan = planning.plan(
+        RECIPE,
+        RECIPE.checkpoints[1],
+        (gb300,),
+        selected=(0,),
+        parameters=params,
+        reserve_bytes=4 << 30,
+    )
+    assert not hasattr(plan, "sm103")
+    assert plan.fits is True
+    assert plan.world_size == 1
+    assert plan.weights_bytes < (250 << 30)
+
+    expected_row, expected_page = _reference_cache_costs(
+        _SM103_PLANNING_MODEL,
+        verification_width=RECIPE.parameters.speculation.draft_tokens + 1,
+        dspark=True,
+        page_tokens=RECIPE.page_tokens,
+    )
+    expected_graph = (8 << 30) + sm103_cfg.staging_bytes(_SM103_PLANNING_MODEL)
+    assert plan.costs.state_row_bytes == expected_row
+    assert plan.costs.page_bytes == expected_page
+    assert plan.costs.graph_bytes == expected_graph
+    assert plan.graph_bytes == expected_graph
+
+    manifest = {key: (scope, value) for key, scope, value in plan.parameters.manifest_parameters(plan.parameter_context)}
+    expected_sm103_sha = hashlib.sha256(
+        json.dumps(sm103_cfg.to_dict(), sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    expected_steering_sha = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    assert manifest["deepseek41.sm103_preparation_sha256"] == (
+        ParameterScope.TARGET_WEIGHT,
+        expected_sm103_sha,
+    )
+    assert manifest["deepseek41.steering_sidecar_sha256"] == (
+        ParameterScope.TARGET_WEIGHT,
+        expected_steering_sha,
+    )
+    assert "expert_scale_compression" not in manifest
+    assert plan.to_dict()["expert_scale_compression"] is None
+
+    # host_embed_tokens subtracts EMBED_TOKENS_BYTES and sm103.context overrides declared_context.
+    embed_path, _ = _write_gb300_sm103_json(
+        tmp_path / "sm103-embed-ctx.json",
+        context=262_144,
+        host_embed_tokens=True,
+    )
+    embed_plan = planning.plan(
+        RECIPE,
+        RECIPE.checkpoints[1],
+        (gb300,),
+        selected=(0,),
+        parameters=replace(RECIPE.parameters, sm103_preparation=str(embed_path)),
+        reserve_bytes=4 << 30,
+    )
+    assert embed_plan.fits is True
+    assert embed_plan.weights_bytes == plan.weights_bytes - EMBED_TOKENS_BYTES
+    assert embed_plan.declared_context == 262_144
+
+    # End-to-end CLI parse_args + resolve_parameters exercises unmodified ignition.cli.
+    from ignition.cli import parse_args, preparation as cli_preparation
+    from ignition.registry import ResolvedModel
+
+    resolved_model = ResolvedModel(recipe=RECIPE, checkpoint=RECIPE.checkpoints[1])
+    parsed_cli = parse_args(
+        [
+            "export",
+            "deepseek-v4.1-flash-1214",
+            "--gpus",
+            "0",
+            "--sm103-preparation",
+            str(sm103_path),
+            "--steering-sidecar",
+            str(sidecar),
+        ],
+        recipes=(RECIPE,),
+    )
+    resolved_cli = cli_preparation.resolve_parameters(resolved_model, parsed_cli)
+    assert resolved_cli.sm103_preparation == str(sm103_path)
+    assert resolved_cli.steering_sidecar == str(sidecar)
+    assert resolved_cli.expert_scale_compression.encoding is None
+
+    parsed_cli_csf = parse_args(
+        [
+            "export",
+            "deepseek-v4.1-flash-1214",
+            "--gpus",
+            "0",
+            "--sm103-preparation",
+            str(sm103_path),
+            "--expert-scale-compression",
+            "csf",
+        ],
+        recipes=(RECIPE,),
+    )
+    with pytest.raises(UsageError, match="--expert-scale-compression csf"):
+        cli_preparation.resolve_parameters(resolved_model, parsed_cli_csf)
+
+    # CLI resolve clears the implicit CSF default to native while honoring explicit native and rejecting explicit csf.
+    cli_ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=RECIPE.checkpoints[1],
+        root=RECIPE.parameters,
+        defaults=RECIPE.parameters,
+        command="export",
+    )
+    args_implicit = SimpleNamespace(
+        sm103_preparation=str(sm103_path),
+        _explicit_flags={"sm103_preparation": "--sm103-preparation"},
+    )
+    resolved_implicit = RECIPE.parameters.resolve(args_implicit, None, RECIPE.checkpoints[1].alias, cli_ctx)
+    assert resolved_implicit.sm103_preparation == str(sm103_path)
+    assert resolved_implicit.expert_scale_compression.encoding is None
+    resolved_implicit.validate(replace(cli_ctx, root=resolved_implicit, gpus=(gb300,), world_size=1))
+
+    args_explicit_native = SimpleNamespace(
+        sm103_preparation=str(sm103_path),
+        expert_scale_compression="native",
+        _explicit_flags={
+            "sm103_preparation": "--sm103-preparation",
+            "expert_scale_compression": "--expert-scale-compression",
+        },
+    )
+    resolved_native = RECIPE.parameters.resolve(args_explicit_native, None, RECIPE.checkpoints[1].alias, cli_ctx)
+    assert resolved_native.expert_scale_compression.encoding is None
+    resolved_native.validate(replace(cli_ctx, root=resolved_native, gpus=(gb300,), world_size=1))
+
+    args_explicit_csf = SimpleNamespace(
+        sm103_preparation=str(sm103_path),
+        expert_scale_compression="csf",
+        _explicit_flags={
+            "sm103_preparation": "--sm103-preparation",
+            "expert_scale_compression": "--expert-scale-compression",
+        },
+    )
+    resolved_csf = RECIPE.parameters.resolve(args_explicit_csf, None, RECIPE.checkpoints[1].alias, cli_ctx)
+    assert resolved_csf.expert_scale_compression.encoding == "csf"
+    with pytest.raises(UsageError, match="--expert-scale-compression csf"):
+        resolved_csf.validate(replace(cli_ctx, root=resolved_csf, gpus=(gb300,), world_size=1))
+
+    # --no-mtp works with target-only SM103 placements and omits draft weight bytes.
+    no_draft_path, _ = _write_gb300_sm103_json(tmp_path / "sm103-no-draft.json", include_draft=False)
+    no_draft_plan = planning.plan(
+        RECIPE,
+        RECIPE.checkpoints[1],
+        (gb300,),
+        selected=(0,),
+        parameters=replace(RECIPE.parameters.without_speculation(), sm103_preparation=str(no_draft_path)),
+        reserve_bytes=4 << 30,
+    )
+    assert no_draft_plan.fits is True
+    assert no_draft_plan.weights_bytes < plan.weights_bytes
+    expected_plain_row, _ = _reference_cache_costs(
+        _SM103_PLANNING_MODEL, verification_width=1, dspark=False, page_tokens=RECIPE.page_tokens,
+    )
+    assert no_draft_plan.costs.state_row_bytes == expected_plain_row
+
+
+def test_sm103_preparation_validation_fails_closed(tmp_path: Path) -> None:
+    sm103_path, _ = _write_gb300_sm103_json(tmp_path / "sm103-valid.json")
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not-valid-json")
+    bad_schema = tmp_path / "bad-schema.json"
+    bad_schema.write_text(json.dumps({"version": 2, "placements": {}, "host_lane_clusters": 4}))
+
+    gb300_0 = planning.Gpu(0, "GB300", "GPU-gb300-0", 256 << 30, 250 << 30, (10, 3))
+    gb300_1 = planning.Gpu(1, "GB300", "GPU-gb300-1", 256 << 30, 250 << 30, (10, 3))
+    rtx_0 = planning.Gpu(0, "RTX PRO 6000", "GPU-rtx-0", 96 << 30, 95 << 30, (12, 0))
+    ckpt = RECIPE.checkpoints[1]
+    base = replace(RECIPE.parameters, sm103_preparation=str(sm103_path))
+
+    # Missing file and invalid JSON/schema.
+    with pytest.raises(UsageError, match="does not exist"):
+        planning.plan(RECIPE, ckpt, (gb300_0,), selected=(0,),
+                      parameters=replace(RECIPE.parameters, sm103_preparation=str(tmp_path / "missing.json")))
+    with pytest.raises(UsageError, match="--sm103-preparation"):
+        planning.plan(RECIPE, ckpt, (gb300_0,), selected=(0,),
+                      parameters=replace(RECIPE.parameters, sm103_preparation=str(bad_json)))
+    with pytest.raises(UsageError, match="--sm103-preparation"):
+        planning.plan(RECIPE, ckpt, (gb300_0,), selected=(0,),
+                      parameters=replace(RECIPE.parameters, sm103_preparation=str(bad_schema)))
+
+    # Non-SM103 GPU, multi-GPU, multi-host.
+    with pytest.raises(UsageError, match="SM103 GPUs"):
+        planning.plan(RECIPE, ckpt, (rtx_0,), selected=(0,), parameters=base)
+    with pytest.raises(UsageError, match="single-GPU TP1"):
+        planning.plan(RECIPE, ckpt, (gb300_0, gb300_1), selected=(0, 1), parameters=base)
+    with pytest.raises(UsageError, match="multi-host"):
+        planning.plan(RECIPE, ckpt, (gb300_0,), selected=(0,), parameters=replace(base, multi_host=True))
+
+    # Explicit CSF (both non-implicit dataclass and explicit_flags).
+    with pytest.raises(UsageError, match="--expert-scale-compression csf"):
+        planning.plan(
+            RECIPE, ckpt, (gb300_0,), selected=(0,),
+            parameters=replace(base, expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf")),
+        )
+    with pytest.raises(UsageError, match="--expert-scale-compression csf"):
+        planning.plan(
+            RECIPE, ckpt, (gb300_0,), selected=(0,),
+            parameters=base,
+            explicit_flags=frozenset({"--expert-scale-compression"}),
+        )
+
+    # Incompatible flags fail closed.
+    incompatible_cases = [
+        ("row-shard-prefill", replace(base, row_shard_prefill=True)),
+        ("packed-prefill", replace(base, packed_prefill=True)),
+        ("enable-offload", replace(base, tiered_moe_offload=replace(base.tiered_moe_offload, enabled=True))),
+        ("offload-extents-dir", replace(base, tiered_moe_offload=replace(base.tiered_moe_offload, extents_dir=str(tmp_path)))),
+        ("vocabulary-parallel-sampling", replace(base, vocabulary_parallel_sampling=True)),
+        ("prompt-logprobs", replace(base, prompt_logprobs=PromptLogprobsParameters(enabled=True))),
+        ("dfly2", replace(base, speculation=replace(base.speculation, method="dfly2", draft_tokens=5))),
+        (
+            "markov-head-quantization",
+            replace(
+                base,
+                draft_quantization=DraftQuantizationParameters(
+                    markov_head_quantization="nvfp4",
+                    draft_head_choices=base.draft_quantization.draft_head_choices,
+                    draft_body_choices=base.draft_quantization.draft_body_choices,
+                    markov_head_choices=base.draft_quantization.markov_head_choices,
+                ),
+            ),
+        ),
+        ("prefill_staging.min_rows", replace(base, prefill_chunk=512)),
+        ("every enabled", replace(base.without_speculation(), sm103_preparation=str(sm103_path))),
+    ]
+    for pattern, bad_params in incompatible_cases:
+        with pytest.raises(UsageError, match=pattern):
+            planning.plan(RECIPE, ckpt, (gb300_0,), selected=(0,), parameters=bad_params)
+
+    # EXL3 and TrellisMX checkpoints fail closed.
+    exl3_ckpt = DeepSeek41Checkpoint(
+        alias=ckpt.alias, repository=ckpt.repository, revision=ckpt.revision, architecture=ckpt.architecture,
+        stored_bytes=ckpt.stored_bytes, device_bytes=ckpt.device_bytes, draft_bytes=ckpt.draft_bytes,
+        exl3_codebook="mul1",
+    )
+    tmx_ckpt = DeepSeek41Checkpoint(
+        alias=ckpt.alias, repository=ckpt.repository, revision=ckpt.revision, architecture=ckpt.architecture,
+        stored_bytes=ckpt.stored_bytes, device_bytes=ckpt.device_bytes, draft_bytes=ckpt.draft_bytes,
+        trellismx_sidecar_bytes=120 << 30,
+    )
+    with pytest.raises(UsageError, match="EXL3"):
+        planning.plan(RECIPE, exl3_ckpt, (gb300_0,), selected=(0,), parameters=base)
+    with pytest.raises(UsageError, match="TrellisMX"):
+        planning.plan(RECIPE, tmx_ckpt, (gb300_0,), selected=(0,), parameters=base)
+
+
+def test_recipe_prepare_with_sm103_preparation_and_steering_on_plain_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ignition.preparation import rank_group
+
+    sm103_path, sm103_cfg = _write_gb300_sm103_json(tmp_path / "sm103-prep.json")
+    sidecar = _write_sidecar(tmp_path / "steer-prep.safetensors", hidden_size=5120, layers=(4, 12))
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "fp8"}}))
+
+    gb300 = planning.Gpu(0, "GB300", "GPU-gb300", 256 << 30, 250 << 30, (10, 3))
+    plan = planning.plan(
+        RECIPE,
+        RECIPE.checkpoints[1],
+        (gb300,),
+        selected=(0,),
+        parameters=replace(
+            RECIPE.parameters,
+            sm103_preparation=str(sm103_path),
+            steering_sidecar=str(sidecar),
+            max_concurrency=8,
+            prefill_chunk=4096,
+            reserve_bytes=0,
+        ),
+    )
+    assert not hasattr(plan, "sm103")
+    # Even when constructed directly without CLI resolve, implicit CSF default is cleared before PreparationConfig.
+    assert plan.parameters.expert_scale_compression.encoding == "csf"
+    assert plan.parameters.expert_scale_compression.implicit_default is True
+
+    calls: list[tuple] = []
+    prepared_sentinel = SimpleNamespace(memory_report={"pages": 64, "free_device_bytes": 1 << 30})
+    storage = object()
+
+    def _fake_prepare_rank(path, config, *, rank, group, progress, core_storage):
+        calls.append((path, config, rank, group, core_storage))
+        return prepared_sentinel
+
+    monkeypatch.setattr(ds_bootstrap, "prepare_rank", _fake_prepare_rank)
+    monkeypatch.setattr(rank_group, "prepare_group", lambda *a, **kw: pytest.fail("TP1 started peer orchestration"))
+
+    result = RECIPE.prepare(
+        snapshot, plan, compile_forwards=True, kernel_cache=tmp_path, progress=None, core_storage=storage,
+    )
+    assert result is prepared_sentinel
+    assert len(calls) == 1
+    path_arg, config, rank, group, owner = calls[0]
+    assert path_arg == snapshot and rank == 0 and group is None and owner is storage
+    assert config.sm103 == sm103_cfg
+    assert config.steering_sidecar == str(sidecar)
+    assert config.expert_scale_compression is None
+    assert config.devices == (0,)
+    assert config.dspark is True
+
+    # Explicit (non-implicit) CSF reaching prepare() still fails closed.
+    bad_plan = SimpleNamespace(
+        recipe=plan.recipe,
+        checkpoint=plan.checkpoint,
+        gpus=plan.gpus,
+        world_size=1,
+        parameters=replace(
+            plan.parameters,
+            expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf"),
+        ),
+        parameter_context=plan.parameter_context,
+        speculation=plan.speculation,
+        tuning_replica=plan.tuning_replica,
+        declared_context=plan.declared_context,
+        snapshots=plan.snapshots,
+        costs=plan.costs,
+        headroom_bytes=plan.headroom_bytes,
+        reserve_bytes=plan.reserve_bytes,
+        minimum_pages=plan.minimum_pages,
+        hub_cache=plan.hub_cache,
+    )
+    with pytest.raises(UsageError, match="--expert-scale-compression csf"):
+        RECIPE.prepare(
+            snapshot, bad_plan, compile_forwards=True, kernel_cache=tmp_path, progress=None, core_storage=storage,
+        )
+
+
+def test_sm103_preparation_planning_does_not_import_torch(tmp_path: Path) -> None:
+    sm103_path, _ = _write_gb300_sm103_json(tmp_path / "sm103-notorch.json", with_mover=True, with_staging=True)
+    sidecar = _write_sidecar(tmp_path / "steer-notorch.safetensors", hidden_size=5120, layers=(4,))
+    script = """
+from dataclasses import replace
+import sys
+from ignition import planning
+from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+sm103_path, sidecar_path = sys.argv[1], sys.argv[2]
+gb300 = planning.Gpu(0, "GB300", "GPU-gb300", 256 << 30, 250 << 30, (10, 3))
+params = replace(
+    RECIPE.parameters,
+    sm103_preparation=sm103_path,
+    steering_sidecar=sidecar_path,
+)
+plan = planning.plan(RECIPE, RECIPE.checkpoints[1], (gb300,), selected=(0,), parameters=params, reserve_bytes=4 << 30)
+assert plan.fits is True
+assert plan.world_size == 1
+entries = dict((k, (s, v)) for k, s, v in plan.parameters.manifest_parameters(plan.parameter_context))
+assert "deepseek41.sm103_preparation_sha256" in entries
+assert "deepseek41.steering_sidecar_sha256" in entries
+assert "torch" not in sys.modules
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(sm103_path), str(sidecar)],
+        check=False,
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

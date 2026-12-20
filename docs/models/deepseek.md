@@ -112,6 +112,22 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     (steered layers run unfused FP8 shared-expert projections while unsteered
     layers retain fused MegaMoE shared experts; SM103 support is verified by CPU
     unit tests and remains pending GB300 export and live-serving qualification).
+  - `--sm103-preparation PATH`: path to a version-1 JSON file declaring explicit
+    single-GPU SM103 reference expert placement (`layers.*.ffn` and, when
+    learned speculation is active, `mtp.*.ffn`), host-lane cluster count, and
+    optional prefill staging, dynamic expert mover, inline CSF, host embedding,
+    and context settings. Restricts planning to one local SM103 GPU, computes
+    HBM weight, staging, and reference cache costs from the placement file,
+    records `deepseek41.sm103_preparation_sha256` in the preparation manifest,
+    clears the implicit `csf` expert scale-compression default to native scales,
+    and rejects explicit `--expert-scale-compression csf`, multi-GPU,
+    multi-host, non-SM103 GPUs, `--enable-offload`, `--offload-extents-dir`,
+    `--row-shard-prefill`, `--packed-prefill`, `--vocabulary-parallel-sampling`,
+    `--prompt-logprobs`, `--speculative-method dfly2`, NVFP4 Markov head
+    quantization, EXL3 checkpoints, and TrellisMX sidecars fail-closed.
+    Parameter resolution, planning, and preparation wiring are verified by CPU
+    unit tests; end-to-end GB300 `ignition export` and live `flare run`
+    qualification remain pending hardware testing.
 - **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
   On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
   placement/schedule/fusion policies derived from hardware topology and explicit
