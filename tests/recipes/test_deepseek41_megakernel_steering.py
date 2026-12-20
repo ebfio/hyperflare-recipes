@@ -1,21 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-CPU verification suite for inline steering in DS41 W4A8 persistent megakernels.
+"""Pure-CPU contract suite and SM120 CUDA parity test for inline steering in DS41 W4A8 megakernels.
 
 Covers:
-1. Runtime ``inspect.signature`` capability probing (``w4a8_{layer,ffn}_megakernel_supports_steering``).
+1. Runtime ``inspect.signature`` capability probing (``w4a8_{layer,ffn}_megakernel_supports_steering``)
+   and ``_accepts_explicit_kwarg`` memoization (including monkeypatch and unhashable-callable safety).
 2. Decoder megakernel selection gating across steered/unsteered layers and TrellisMX fail-closed.
 3. Fail-closed ``token_scale`` and bound steering tensor validation (never accepting Python floats).
 4. FFN-only inline steering (eliminating the dead-code external ``steer_shared_expert`` bug on
    combined ``routed + shared`` outputs).
 5. Custom-op schema, ``register_fake`` / ``FakeTensorMode`` / ``torch.compile`` tensor-only
    ``alpha_tensor`` rebinding, and mixed ``L=3 -> L=4`` / ``L=36 -> L=37`` ``post_norm`` linking.
+6. ``FLARE_RUN_CUDA_TESTS=1`` SM120 real-kernel parity for ``PreparedDS41Mxfp4Megakernel`` and
+   ``PreparedDS41FullLayerMegakernel`` (``run_full_layer`` and ``run_post_norm``).
 """
 
 from __future__ import annotations
 
 import inspect
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -23,10 +27,15 @@ import torch
 
 from hyperflare_recipes.components import ds41_mxfp4_megakernel as mega
 from hyperflare_recipes.components import ds41_trellismx_megakernel as tmx_mega
+from hyperflare_recipes.components import weights as weights_comp
 from hyperflare_recipes.components.mhc_overlap import SplitLaggedMHC
 from hyperflare_recipes.recipes.deepseek41 import decoder
 from hyperflare_recipes.recipes.deepseek41 import staged as ds_staged
-from hyperflare_recipes.recipes.deepseek41.steering import LayerSteering
+from hyperflare_recipes.recipes.deepseek41.steering import (
+    LayerSteering,
+    steer_attention,
+    steer_shared_expert,
+)
 
 
 def _make_steering(
@@ -623,6 +632,80 @@ def test_w4a8_megakernel_steering_probe_matches_installed_b12x() -> None:
     assert mega.w4a8_layer_megakernel_supports_steering() is expected_layer
     assert mega.w4a8_ffn_megakernel_supports_steering() is expected_ffn
     assert not _has_explicit(launch_ffn, "steer_gain_delta")
+
+
+def test_accepts_explicit_kwarg_memoizes_and_handles_monkeypatch_and_unhashable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_accepts_explicit_kwarg caches repeated lookups, respects monkeypatched callables, and handles unhashable ones."""
+    orig_signature = inspect.signature
+    sig_calls: list[object] = []
+
+    def _counting_signature(obj, *args, **kwargs):
+        sig_calls.append(obj)
+        return orig_signature(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect, "signature", _counting_signature)
+
+    def _fn_with_steer(*, steer_enabled: bool = False):
+        return steer_enabled
+
+    def _fn_var_kw(**kwargs):
+        return kwargs
+
+    def _fn_without_steer(*, other: int = 0):
+        return other
+
+    # None short-circuits without calling inspect.signature.
+    assert weights_comp._accepts_explicit_kwarg(None, "steer_enabled") is False
+    assert sig_calls == []
+
+    # Repeated calls for the same (fn, name) invoke inspect.signature only once.
+    assert weights_comp._accepts_explicit_kwarg(_fn_with_steer, "steer_enabled") is True
+    assert weights_comp._accepts_explicit_kwarg(_fn_with_steer, "steer_enabled") is True
+    assert weights_comp._accepts_explicit_kwarg(_fn_with_steer, "steer_enabled") is True
+    assert sig_calls == [_fn_with_steer]
+
+    # Different parameter name on same callable parses once and memoizes.
+    assert weights_comp._accepts_explicit_kwarg(_fn_with_steer, "steer_gain_delta") is False
+    assert weights_comp._accepts_explicit_kwarg(_fn_with_steer, "steer_gain_delta") is False
+    assert sig_calls == [_fn_with_steer, _fn_with_steer]
+
+    # Swapping a module attribute via monkeypatch uses the distinct callable without stale hits.
+    holder = SimpleNamespace(target=_fn_with_steer)
+    assert weights_comp._accepts_explicit_kwarg(holder.target, "steer_enabled") is True
+    assert len(sig_calls) == 2
+
+    monkeypatch.setattr(holder, "target", _fn_var_kw)
+    assert weights_comp._accepts_explicit_kwarg(holder.target, "steer_enabled") is False
+    assert weights_comp._accepts_explicit_kwarg(holder.target, "steer_enabled") is False
+    assert len(sig_calls) == 3
+
+    monkeypatch.setattr(holder, "target", _fn_without_steer)
+    assert weights_comp._accepts_explicit_kwarg(holder.target, "steer_enabled") is False
+    assert weights_comp._accepts_explicit_kwarg(holder.target, "steer_enabled") is False
+    assert len(sig_calls) == 4
+
+    # Unhashable callables fall back cleanly without raising TypeError.
+    class _UnhashableExplicit:
+        __hash__ = None  # type: ignore[assignment]
+
+        def __call__(self, *, steer_enabled: bool = False):
+            return steer_enabled
+
+    class _UnhashableVarKw:
+        __hash__ = None  # type: ignore[assignment]
+
+        def __call__(self, **kwargs):
+            return kwargs
+
+    unhashable_yes = _UnhashableExplicit()
+    unhashable_kw = _UnhashableVarKw()
+    with pytest.raises(TypeError):
+        hash(unhashable_yes)
+    assert weights_comp._accepts_explicit_kwarg(unhashable_yes, "steer_enabled") is True
+    assert weights_comp._accepts_explicit_kwarg(unhashable_yes, "missing") is False
+    assert weights_comp._accepts_explicit_kwarg(unhashable_kw, "steer_enabled") is False
 
 
 # ---------------------------------------------------------------------------
@@ -1542,3 +1625,640 @@ def test_pool_workspace_canonical_presplit_and_staged_sig_with_steering(
         SimpleNamespace(cute_megakernel=SimpleNamespace(steer_enabled=True), cute_megakernel_full_layer=True)
     )
     assert sig_off != sig_on
+
+
+# ---------------------------------------------------------------------------
+# 6. SM120 CUDA real-kernel steering parity (FLARE_RUN_CUDA_TESTS=1)
+# ---------------------------------------------------------------------------
+
+
+def _bf16_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Signed-magnitude ordered BF16 ULP distance between two BF16 tensors."""
+    assert a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+    ua = a.view(torch.uint16).to(torch.int32)
+    ub = b.view(torch.uint16).to(torch.int32)
+    oa = torch.where((ua & 0x8000) != 0, 0x8000 - (ua & 0x7FFF), ua + 0x8000)
+    ob = torch.where((ub & 0x8000) != 0, 0x8000 - (ub & 0x7FFF), ub + 0x8000)
+    return (oa - ob).abs()
+
+
+def _cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float(
+        torch.nn.functional.cosine_similarity(
+            a.float().reshape(1, -1), b.float().reshape(1, -1)
+        ).item()
+    )
+
+
+def _combine_shared_and_route_slot_order(
+    shared_bf16: torch.Tensor, route_bf16: torch.Tensor
+) -> torch.Tensor:
+    """Sum shared_out + route_out in deterministic kernel slot order (0..top_k-1)."""
+    acc = shared_bf16.to(torch.float32)
+    for k_i in range(route_bf16.shape[1]):
+        acc = acc + route_bf16[:, k_i, :].to(torch.float32)
+    return acc.to(torch.bfloat16)
+
+
+def _sim_kernel_chunked_dot(x_bf16: torch.Tensor, d_f32: torch.Tensor) -> torch.Tensor:
+    """Bit-accurate simulation of the kernel's 40x128 deterministic FP32 dot reduction."""
+    m = x_bf16.shape[0]
+    chunks = x_bf16.shape[1] // 128
+    xf = x_bf16.to(torch.float32).reshape(m, chunks, 16, 8)
+    df = d_f32.to(torch.float32).reshape(1, chunks, 16, 8)
+    p = xf * df
+    lane_sum = ((p[..., 0] + p[..., 1]) + (p[..., 2] + p[..., 3])) + (
+        (p[..., 4] + p[..., 5]) + (p[..., 6] + p[..., 7])
+    )
+    s = lane_sum
+    for step in (1, 2, 4, 8):
+        idx = torch.arange(16, device=s.device) ^ step
+        s = s + s[:, :, idx]
+    chunk_dots = s[:, :, 0]
+    v = chunk_dots[:, :16] + chunk_dots[:, 16:32]
+    v = v.clone()
+    v[:, :8] = v[:, :8] + chunk_dots[:, 32:40]
+    for step in (1, 2, 4, 8):
+        idx = torch.arange(16, device=v.device) ^ step
+        v = v + v[:, idx]
+    return v[:, 0]
+
+
+def _ref_steer_shared_chunked(
+    shared_bf16: torch.Tensor,
+    scale_1d: torch.Tensor,
+    alpha_1: torch.Tensor,
+    d_f32: torch.Tensor,
+) -> torch.Tensor:
+    """Exact Point-2 shared-only reference matching the kernel's 40x128 FP32 reduction."""
+    out = shared_bf16.clone()
+    active = scale_1d != 0.0
+    if not bool(active.any().item()):
+        return out
+    sh_act = shared_bf16[active]
+    s_act = scale_1d[active]
+    coeff = (s_act * alpha_1.reshape(()).float()) * _sim_kernel_chunked_dot(sh_act, d_f32)
+    out[active] = (sh_act.float() - coeff.unsqueeze(-1) * d_f32.unsqueeze(0)).to(torch.bfloat16)
+    return out
+
+
+def _post_mhc_ref(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+) -> torch.Tensor:
+    return (
+        post.unsqueeze(-1) * x.unsqueeze(1).float()
+        + (comb.unsqueeze(-1) * residual.unsqueeze(2).float()).sum(dim=1)
+    ).to(x.dtype)
+
+
+def _require_sm120_steering_cuda() -> torch.device:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for SM120 megakernel steering parity")
+    device = torch.device("cuda", torch.cuda.current_device())
+    cap = torch.cuda.get_device_capability(device)
+    if cap != (12, 0):
+        pytest.skip(f"W4A8 persistent megakernels require SM120, got {cap}")
+    if not (
+        mega.w4a8_ffn_megakernel_supports_steering()
+        and mega.w4a8_layer_megakernel_supports_steering()
+    ):
+        pytest.skip("installed b12x W4A8 persistent megakernels do not support inline steering")
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    if sm_count * 2 < 120:
+        pytest.skip(f"requires >= 60 SMs (grid_ctas >= 120 at cps=2), got {sm_count}")
+    return device
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1",
+)
+@torch.no_grad()
+def test_sm120_w4a8_megakernel_steering_parity_cuda() -> None:
+    """Verify SM120 real-kernel parity for PreparedDS41Mxfp4Megakernel and PreparedDS41FullLayerMegakernel.
+
+    Checks:
+    - FFN-only: shared-partial-only steering isolation (routed expert output untouched),
+      bit-exact ``0 ULP`` identity on ``token_scale == 0`` (``+0.0`` and ``-0.0``),
+      ``<= 1`` BF16 ULP parity against the unfused reference, ``attention_gain_delta``
+      non-interference, and in-place ``alpha_tensor`` mutation without recompilation.
+    - Full-layer (``run_full_layer`` and ``run_post_norm``): attention-only
+      ``attention_gain_delta`` (affects Point-1 attention output and does NOT perturb
+      Point-2 FFN shared output) and in-place ``alpha_tensor`` mutation without recompilation.
+    """
+    device = _require_sm120_steering_cuda()
+
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.gemm.blockscaled import pack_weight
+    from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.kernels.persistent_layer import (
+        LAYER_HC,
+        LAYER_MIX,
+        LAYER_OAK,
+        LAYER_ROPE_HALF,
+        default_oa_for_intermediate,
+        persistent_layer_workspace_layout,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_ffn import (
+        persistent_ffn_workspace_layout,
+    )
+
+    tokens = 12
+    hidden = 5120
+    inter = 768
+    num_experts = 128
+    top_k = 3
+    swiglu_limit = 10.0
+    routed_scale = 1.0
+
+    g = torch.Generator(device=device).manual_seed(48501)
+
+    # Balanced synthetic W4A8 routed + MXFP8 shared weights so both partials are O(1) in BF16.
+    w13_raw = torch.randint(
+        0, 256, (num_experts, 2 * inter, hidden // 2), dtype=torch.uint8, device=device, generator=g
+    )
+    w2_raw = torch.randint(
+        0, 256, (num_experts, hidden, inter // 2), dtype=torch.uint8, device=device, generator=g
+    )
+    w13_sf = torch.randint(
+        119, 122, (num_experts, 2 * inter, hidden // 32), dtype=torch.uint8, device=device, generator=g
+    )
+    w2_sf = torch.randint(
+        123, 126, (num_experts, hidden, inter // 32), dtype=torch.uint8, device=device, generator=g
+    )
+    plan = moe.plan_weights(
+        source=moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+        activation=moe.ActivationSpec(
+            mode="a8",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            swiglu_limit=swiglu_limit,
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=num_experts, hidden_size=hidden, intermediate_size=inter
+        ),
+    )
+    prepared_moe = moe.prepare_weights(
+        plan=plan,
+        weights=moe.PackedWeights(
+            w13=w13_raw,
+            w2=w2_raw,
+            w13_block_scales=w13_sf.view(torch.float8_e8m0fnu),
+            w2_block_scales=w2_sf.view(torch.float8_e8m0fnu),
+            w13_global_scales=torch.ones(num_experts, dtype=torch.float32, device=device),
+            w2_global_scales=torch.ones(num_experts, dtype=torch.float32, device=device),
+        ),
+    )
+
+    sh_gu_q = (
+        torch.randn((2 * inter, hidden), dtype=torch.bfloat16, device=device, generator=g) * 0.06
+    ).to(torch.float8_e4m3fn)
+    sh_gu_s = torch.full((2 * inter, hidden // 32), 127, dtype=torch.uint8, device=device)
+    sh_gu_w = pack_weight(sh_gu_q, sh_gu_s, recipe="mxfp8")
+
+    sh_dn_q = (
+        torch.randn((hidden, inter), dtype=torch.bfloat16, device=device, generator=g) * 0.06
+    ).to(torch.float8_e4m3fn)
+    sh_dn_s = torch.full((hidden, inter // 32), 127, dtype=torch.uint8, device=device)
+    sh_dn_w = pack_weight(sh_dn_q, sh_dn_s, recipe="mxfp8")
+
+    w_router = (
+        torch.randn((num_experts, hidden), dtype=torch.bfloat16, device=device, generator=g) * 0.05
+    ).contiguous()
+    cb = (torch.randn((num_experts,), dtype=torch.float32, device=device, generator=g) * 0.1).contiguous()
+    expert_weights = SimpleNamespace(
+        router=w_router,
+        correction=cb,
+        vision_correction=None,
+        experts=prepared_moe,
+        shared=SimpleNamespace(gate_up=sh_gu_w, down=sh_dn_w),
+    )
+
+    scale_zero_2d = torch.tensor(
+        [[0.0], [-0.0]] * (tokens // 2), dtype=torch.float32, device=device
+    )
+    scale_mix_vals = [0.0, -0.0, 0.0, -0.0, 1.0, 0.5, 1.0, 0.25, 0.0, 1.0, -0.0, 0.75]
+    scale_mix_2d = torch.tensor(scale_mix_vals, dtype=torch.float32, device=device).unsqueeze(1)
+    scale_mix_1d = scale_mix_2d.squeeze(1).contiguous()
+    zero_mask = scale_mix_1d == 0.0
+    nz_mask = ~zero_mask
+
+    # -----------------------------------------------------------------------
+    # A. PreparedDS41Mxfp4Megakernel (FFN-only): shared-partial-only isolation
+    # -----------------------------------------------------------------------
+    y_norm = (
+        torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device, generator=g) * 0.4
+    ).contiguous()
+    assert mega.PreparedDS41Mxfp4Megakernel.fits(
+        y_norm,
+        expert_weights,
+        top_k=top_k,
+        score_func="sqrtsoftplus",
+        renormalize=True,
+        swiglu_limit=swiglu_limit,
+        steering=None,
+    )
+    ffn_unsteered = mega.PreparedDS41Mxfp4Megakernel(
+        y_norm,
+        expert_weights,
+        session=None,
+        top_k=top_k,
+        routed_scaling_factor=routed_scale,
+        swiglu_limit=swiglu_limit,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        steering=None,
+    )
+    out_base = ffn_unsteered(y_norm)
+    torch.cuda.synchronize(device)
+
+    ffn_ws_layout = persistent_ffn_workspace_layout(inter, max_rows=ffn_unsteered.max_rows)
+    sh_off, sh_sz = ffn_ws_layout["shared_out"]
+    shared_base = (
+        ffn_unsteered.workspace[sh_off : sh_off + sh_sz]
+        .view(torch.bfloat16)
+        .reshape(ffn_unsteered.max_rows, hidden)[:tokens]
+        .clone()
+    )
+    ro_off, _ = ffn_ws_layout["route_out"]
+    route_base = (
+        ffn_unsteered.workspace[ro_off : ro_off + tokens * top_k * hidden * 2]
+        .view(torch.bfloat16)
+        .reshape(tokens, top_k, hidden)
+        .clone()
+    )
+    assert torch.equal(
+        out_base.view(torch.uint16),
+        _combine_shared_and_route_slot_order(shared_base, route_base).view(torch.uint16),
+    )
+
+    # Align d_ffn 50/50 with shared and routed partials so steering combined output diverges sharply.
+    sh_unit = shared_base[4].float() / shared_base[4].float().norm().clamp_min(1e-6)
+    rt_sum_4 = route_base[4].float().sum(dim=0)
+    rt_unit = rt_sum_4 / rt_sum_4.norm().clamp_min(1e-6)
+    d_ffn = sh_unit + rt_unit
+    d_ffn = (d_ffn / d_ffn.norm().clamp_min(1e-6)).contiguous()
+    gain_ffn = (torch.randn((hidden,), dtype=torch.float32, device=device, generator=g) * 0.25).contiguous()
+    ffn_steering = LayerSteering(
+        alpha_tensor=torch.tensor([0.85], dtype=torch.float32, device=device),
+        direction=d_ffn,
+        attention_gain_delta=gain_ffn,
+    )
+    assert mega.PreparedDS41Mxfp4Megakernel.fits(
+        y_norm,
+        expert_weights,
+        top_k=top_k,
+        score_func="sqrtsoftplus",
+        renormalize=True,
+        swiglu_limit=swiglu_limit,
+        steering=ffn_steering,
+    )
+    ffn_steered = mega.PreparedDS41Mxfp4Megakernel(
+        y_norm,
+        expert_weights,
+        session=None,
+        top_k=top_k,
+        routed_scaling_factor=routed_scale,
+        swiglu_limit=swiglu_limit,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        steering=ffn_steering,
+    )
+
+    # All-zero (+0.0 / -0.0) token_scale reproduces unsteered output bit-for-bit.
+    out_zero = ffn_steered(y_norm, token_scale=scale_zero_2d)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_zero.view(torch.uint16), out_base.view(torch.uint16))
+
+    # Mixed zero/nonzero batch: 0 ULP on zero rows, <= 1 BF16 ULP against shared-only reference,
+    # and routed expert output stays completely unsteered.
+    out_mix = ffn_steered(y_norm, token_scale=scale_mix_2d)
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_mix[zero_mask].view(torch.uint16), out_base[zero_mask].view(torch.uint16))
+    assert not torch.equal(out_mix[nz_mask].view(torch.uint16), out_base[nz_mask].view(torch.uint16))
+
+    sh_chunked = _ref_steer_shared_chunked(
+        shared_base, scale_mix_1d, ffn_steering.alpha_tensor, ffn_steering.direction
+    )
+    out_ref_chunked = _combine_shared_and_route_slot_order(sh_chunked, route_base)
+    assert int(_bf16_ulp_diff(out_mix[nz_mask], out_ref_chunked[nz_mask]).max().item()) <= 1
+
+    sh_triton = steer_shared_expert(shared_base, ffn_steering, scale_mix_2d)
+    out_ref_triton = _combine_shared_and_route_slot_order(sh_triton, route_base)
+    assert _cos_sim(out_mix[nz_mask], out_ref_triton[nz_mask]) > 0.9999
+    assert torch.allclose(
+        out_mix[nz_mask].float(), out_ref_triton[nz_mask].float(), atol=1e-2, rtol=2 * (2**-7)
+    )
+
+    out_wrong_combined = steer_shared_expert(out_base, ffn_steering, scale_mix_2d)
+    err_ref = (out_mix[nz_mask].float() - out_ref_triton[nz_mask].float()).abs().max().item()
+    err_wrong = (out_mix[nz_mask].float() - out_wrong_combined[nz_mask].float()).abs().max().item()
+    assert err_wrong > max(1e-2, 10.0 * err_ref)
+
+    # FFN-only ignores attention_gain_delta and accepts 1D FP32[M] identically without recompiling.
+    with kernel_resolution_guard("FFN 1D scale and gain mutation must not recompile"):
+        ffn_steering.attention_gain_delta.fill_(5.0)
+        out_1d = ffn_steered(y_norm, token_scale=scale_mix_1d)
+        torch.cuda.synchronize(device)
+    assert torch.equal(out_1d.view(torch.uint16), out_mix.view(torch.uint16))
+    ffn_steering.attention_gain_delta.copy_(gain_ffn)
+
+    # In-place alpha_tensor mutation takes effect immediately with zero recompilation.
+    with kernel_resolution_guard("FFN in-place alpha_tensor mutation must not recompile"):
+        ffn_steering.alpha_tensor.fill_(0.25)
+        out_mut = ffn_steered(y_norm, token_scale=scale_mix_2d)
+        torch.cuda.synchronize(device)
+    assert torch.equal(out_mut[zero_mask].view(torch.uint16), out_base[zero_mask].view(torch.uint16))
+    assert not torch.equal(out_mut[nz_mask].view(torch.uint16), out_mix[nz_mask].view(torch.uint16))
+    sh_mut_chunked = _ref_steer_shared_chunked(
+        shared_base, scale_mix_1d, ffn_steering.alpha_tensor, ffn_steering.direction
+    )
+    out_mut_ref = _combine_shared_and_route_slot_order(sh_mut_chunked, route_base)
+    assert int(_bf16_ulp_diff(out_mut[nz_mask], out_mut_ref[nz_mask]).max().item()) <= 1
+    sh_mut_triton = steer_shared_expert(shared_base, ffn_steering, scale_mix_2d)
+    assert (
+        _cos_sim(
+            out_mut[nz_mask],
+            _combine_shared_and_route_slot_order(sh_mut_triton, route_base)[nz_mask],
+        )
+        > 0.9999
+    )
+
+    # -----------------------------------------------------------------------
+    # B. PreparedDS41FullLayerMegakernel (run_full_layer + run_post_norm)
+    # -----------------------------------------------------------------------
+    oa = default_oa_for_intermediate(inter)
+    num_o_groups = oa // 1024
+    wo_a_q = (
+        torch.randn((oa, LAYER_OAK), dtype=torch.bfloat16, device=device, generator=g) * 0.08
+    ).to(torch.float8_e4m3fn)
+    wo_a_s = torch.randint(
+        125, 130, (oa, LAYER_OAK // 32), dtype=torch.uint8, device=device, generator=g
+    )
+    wo_a_w = pack_weight(wo_a_q, wo_a_s, recipe="mxfp8")
+
+    wo_b_q = (
+        torch.randn((hidden, oa), dtype=torch.bfloat16, device=device, generator=g) * 0.08
+    ).to(torch.float8_e4m3fn)
+    wo_b_s = torch.randint(
+        125, 130, (hidden, oa // 32), dtype=torch.uint8, device=device, generator=g
+    )
+    wo_b_w = pack_weight(wo_b_q, wo_b_s, recipe="mxfp8")
+
+    fn = (
+        torch.randn((LAYER_MIX, LAYER_HC * hidden), dtype=torch.float32, device=device, generator=g)
+        / 64.0
+    ).contiguous()
+    hc_scale = (torch.randn((3,), dtype=torch.float32, device=device, generator=g) / 3.0).contiguous()
+    hc_base = (torch.randn((LAYER_MIX,), dtype=torch.float32, device=device, generator=g) / 5.0).contiguous()
+    ffn_norm = (
+        torch.randn((hidden,), dtype=torch.bfloat16, device=device, generator=g) * 0.25 + 1.0
+    ).contiguous()
+    next_norm = (
+        torch.randn((hidden,), dtype=torch.bfloat16, device=device, generator=g) * 0.25 + 1.0
+    ).contiguous()
+
+    layer_weights = SimpleNamespace(
+        experts=expert_weights,
+        attention={"output": SimpleNamespace(wo_a=wo_a_w, wo_b=wo_b_w)},
+        residual={
+            "hc_ffn_fn": fn,
+            "hc_ffn_scale": hc_scale,
+            "hc_ffn_base": hc_base,
+            "ffn_norm.weight": ffn_norm,
+        },
+    )
+
+    o_attn = (
+        torch.randn((tokens, num_o_groups * LAYER_OAK), dtype=torch.bfloat16, device=device, generator=g)
+        * 0.4
+    ).contiguous()
+    angles_raw = (
+        torch.randn((tokens, LAYER_ROPE_HALF), dtype=torch.float32, device=device, generator=g) * 2.0
+    )
+    angles = torch.cat((torch.cos(angles_raw), torch.sin(angles_raw)), dim=-1).contiguous()
+    resid0 = (
+        torch.randn((tokens, LAYER_HC, hidden), dtype=torch.bfloat16, device=device, generator=g) * 0.3
+    ).contiguous()
+    attn_post = (
+        torch.rand((tokens, LAYER_HC), dtype=torch.float32, device=device, generator=g) * 1.4 + 0.2
+    ).contiguous()
+    attn_comb = torch.softmax(
+        torch.randn((tokens, LAYER_HC, LAYER_HC), dtype=torch.float32, device=device, generator=g),
+        dim=-1,
+    ).contiguous()
+    attn_pre = (
+        torch.rand((tokens, LAYER_HC), dtype=torch.float32, device=device, generator=g) * 0.8 + 0.1
+    ).contiguous()
+
+    assert mega.PreparedDS41FullLayerMegakernel.fits(
+        y_norm,
+        layer_weights,
+        top_k=top_k,
+        score_func="sqrtsoftplus",
+        renormalize=True,
+        swiglu_limit=swiglu_limit,
+        world_size=1,
+        steering=None,
+    )
+    layer_unsteered = mega.PreparedDS41FullLayerMegakernel(
+        y_norm,
+        layer_weights,
+        session=None,
+        top_k=top_k,
+        routed_scaling_factor=routed_scale,
+        swiglu_limit=swiglu_limit,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        world_size=1,
+        steering=None,
+    )
+    out_l_base, (r1_base, _, _), _ = layer_unsteered.run_full_layer(
+        o_attn, resid0, attn_post, attn_comb, attn_pre, None, angles=angles, token_scale=None
+    )
+    torch.cuda.synchronize(device)
+
+    layer_ws_layout = persistent_layer_workspace_layout(
+        intermediate=inter, max_rows=layer_unsteered.max_rows, oa=oa, full_tail=True
+    )
+    ya_off, ya_sz = layer_ws_layout["y_attn"]
+    lsh_off, lsh_sz = layer_ws_layout["shared_out"]
+    y_attn_base = (
+        layer_unsteered.workspace[ya_off : ya_off + ya_sz]
+        .view(torch.bfloat16)
+        .reshape(layer_unsteered.max_rows, hidden)[:tokens]
+        .clone()
+    )
+    shared_l_base = (
+        layer_unsteered.workspace[lsh_off : lsh_off + lsh_sz]
+        .view(torch.bfloat16)
+        .reshape(layer_unsteered.max_rows, hidden)[:tokens]
+        .clone()
+    )
+    (nr_base, nn_base, pq_base), _ = layer_unsteered.run_post_norm(
+        o_attn, resid0, attn_post, attn_comb, attn_pre, None, next_norm, angles=angles, token_scale=None
+    )
+    torch.cuda.synchronize(device)
+    assert pq_base is None
+
+    # Align d_layer 50/50 with Point-1 y_attn and Point-2 shared_out so alpha mutations strongly affect both.
+    ya_unit = y_attn_base[4].float() / y_attn_base[4].float().norm().clamp_min(1e-6)
+    lsh_unit = shared_l_base[4].float() / shared_l_base[4].float().norm().clamp_min(1e-6)
+    d_layer = ya_unit + lsh_unit
+    d_layer = (d_layer / d_layer.norm().clamp_min(1e-6)).contiguous()
+    gain_layer = (
+        torch.randn((hidden,), dtype=torch.float32, device=device, generator=g) * 0.25
+    ).contiguous()
+    layer_steering = LayerSteering(
+        alpha_tensor=torch.tensor([0.85], dtype=torch.float32, device=device),
+        direction=d_layer,
+        attention_gain_delta=gain_layer,
+    )
+
+    assert mega.PreparedDS41FullLayerMegakernel.fits(
+        y_norm,
+        layer_weights,
+        top_k=top_k,
+        score_func="sqrtsoftplus",
+        renormalize=True,
+        swiglu_limit=swiglu_limit,
+        world_size=1,
+        steering=layer_steering,
+    )
+    layer_steered = mega.PreparedDS41FullLayerMegakernel(
+        y_norm,
+        layer_weights,
+        session=None,
+        top_k=top_k,
+        routed_scaling_factor=routed_scale,
+        swiglu_limit=swiglu_limit,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        world_size=1,
+        steering=layer_steering,
+    )
+    layer_sh_only = mega.PreparedDS41FullLayerMegakernel(
+        y_norm,
+        layer_weights,
+        session=None,
+        top_k=top_k,
+        routed_scaling_factor=0.0,
+        swiglu_limit=swiglu_limit,
+        has_image_mask=False,
+        has_valid_tokens=False,
+        world_size=1,
+        steering=layer_steering,
+    )
+
+    # 1. run_full_layer: Point-1 attention path applies attention_gain_delta; zero rows stay unsteered.
+    out_l_mix, (r1_mix, fpo_mix, fc_mix), fp_mix = layer_steered.run_full_layer(
+        o_attn, resid0, attn_post, attn_comb, attn_pre, None, angles=angles, token_scale=scale_mix_2d
+    )
+    torch.cuda.synchronize(device)
+    y_attn_mix = (
+        layer_steered.workspace[ya_off : ya_off + ya_sz]
+        .view(torch.bfloat16)
+        .reshape(layer_steered.max_rows, hidden)[:tokens]
+        .clone()
+    )
+    r1_ref = _post_mhc_ref(
+        steer_attention(y_attn_mix, layer_steering, scale_mix_2d), resid0, attn_post, attn_comb
+    )
+    r1_no_gain = _post_mhc_ref(
+        steer_shared_expert(y_attn_mix, layer_steering, scale_mix_2d), resid0, attn_post, attn_comb
+    )
+    assert _cos_sim(r1_mix[zero_mask], r1_base[zero_mask]) > 0.99999
+    assert _cos_sim(out_l_mix[zero_mask], out_l_base[zero_mask]) > 0.999
+    assert _cos_sim(r1_mix[nz_mask], r1_ref[nz_mask]) > 0.9998
+    assert not torch.equal(r1_mix[nz_mask].view(torch.uint16), r1_base[nz_mask].view(torch.uint16))
+    err_gain_ok = (r1_mix[nz_mask].float() - r1_ref[nz_mask].float()).abs().max().item()
+    err_gain_missing = (r1_mix[nz_mask].float() - r1_no_gain[nz_mask].float()).abs().max().item()
+    assert err_gain_missing > max(1e-2, 10.0 * err_gain_ok)
+
+    # 2. Point-2 gain isolation on full-layer (routed_scaling_factor=0.0): gain_delta does NOT perturb FFN.
+    out_sh_mix, *_ = layer_sh_only.run_full_layer(
+        o_attn, resid0, attn_post, attn_comb, attn_pre, None, angles=angles, token_scale=scale_mix_2d
+    )
+    torch.cuda.synchronize(device)
+    shared_sh_mix = (
+        layer_sh_only.workspace[lsh_off : lsh_off + lsh_sz]
+        .view(torch.bfloat16)
+        .reshape(layer_sh_only.max_rows, hidden)[:tokens]
+        .clone()
+    )
+    assert torch.equal(out_sh_mix[zero_mask].view(torch.uint16), shared_sh_mix[zero_mask].view(torch.uint16))
+    sh_ok_chunked = _ref_steer_shared_chunked(
+        shared_sh_mix, scale_mix_1d, layer_steering.alpha_tensor, layer_steering.direction
+    )
+    assert int(_bf16_ulp_diff(out_sh_mix[nz_mask], sh_ok_chunked[nz_mask]).max().item()) <= 1
+    sh_ok_triton = steer_shared_expert(shared_sh_mix, layer_steering, scale_mix_2d)
+    sh_wrong_gain = steer_attention(shared_sh_mix, layer_steering, scale_mix_2d)
+    assert _cos_sim(out_sh_mix[nz_mask], sh_ok_triton[nz_mask]) > 0.9999
+    err_ffn_ok = (out_sh_mix[nz_mask].float() - sh_ok_triton[nz_mask].float()).abs().max().item()
+    err_ffn_wrong = (out_sh_mix[nz_mask].float() - sh_wrong_gain[nz_mask].float()).abs().max().item()
+    assert err_ffn_wrong > max(1e-2, 10.0 * err_ffn_ok)
+
+    # 3. run_post_norm parity with fused Post-FFN mHC + next-layer Pre-Attn RMSNorm.
+    (nr_mix, nn_mix, pq_mix), fp_pn_mix = layer_steered.run_post_norm(
+        o_attn, resid0, attn_post, attn_comb, attn_pre, None, next_norm, angles=angles, token_scale=scale_mix_2d
+    )
+    torch.cuda.synchronize(device)
+    assert pq_mix is None
+    ref_nr_mix = _post_mhc_ref(out_l_mix, r1_mix, fpo_mix, fc_mix)
+    ref_y_mix = (fp_mix.unsqueeze(-1) * ref_nr_mix.float()).sum(dim=1).to(torch.bfloat16)
+    ref_nn_mix = (
+        next_norm.float()
+        * (
+            ref_y_mix.float()
+            * torch.rsqrt(ref_y_mix.float().square().mean(dim=-1, keepdim=True) + layer_steered.norm_eps)
+        )
+    ).to(torch.bfloat16)
+    assert _cos_sim(nr_mix, ref_nr_mix) > 0.999
+    assert _cos_sim(nn_mix, ref_nn_mix) > 0.999
+    assert _cos_sim(nr_mix[zero_mask], nr_base[zero_mask]) > 0.999
+    assert _cos_sim(nn_mix[zero_mask], nn_base[zero_mask]) > 0.999
+    assert not torch.equal(nr_mix[nz_mask].view(torch.uint16), nr_base[nz_mask].view(torch.uint16))
+    assert not torch.equal(nn_mix[nz_mask].view(torch.uint16), nn_base[nz_mask].view(torch.uint16))
+    assert (fp_pn_mix - fp_mix).abs().max().item() < 2e-3
+
+    # 4. In-place alpha_tensor mutation takes effect on both run_full_layer and run_post_norm without recompiling.
+    with kernel_resolution_guard("full-layer in-place alpha_tensor mutation must not recompile"):
+        layer_steering.alpha_tensor.fill_(0.20)
+        out_l_mut, (r1_mut, fpo_mut, fc_mut), fp_mut = layer_steered.run_full_layer(
+            o_attn, resid0, attn_post, attn_comb, attn_pre, None, angles=angles, token_scale=scale_mix_2d
+        )
+        torch.cuda.synchronize(device)
+        y_attn_mut = (
+            layer_steered.workspace[ya_off : ya_off + ya_sz]
+            .view(torch.bfloat16)
+            .reshape(layer_steered.max_rows, hidden)[:tokens]
+            .clone()
+        )
+        (nr_mut, nn_mut, _), _ = layer_steered.run_post_norm(
+            o_attn, resid0, attn_post, attn_comb, attn_pre, None, next_norm, angles=angles, token_scale=scale_mix_2d
+        )
+        torch.cuda.synchronize(device)
+
+    r1_mut_ref = _post_mhc_ref(
+        steer_attention(y_attn_mut, layer_steering, scale_mix_2d), resid0, attn_post, attn_comb
+    )
+    assert _cos_sim(r1_mut[zero_mask], r1_base[zero_mask]) > 0.99999
+    assert _cos_sim(r1_mut[nz_mask], r1_mut_ref[nz_mask]) > 0.9998
+    assert not torch.equal(r1_mut[nz_mask].view(torch.uint16), r1_mix[nz_mask].view(torch.uint16))
+
+    ref_nr_mut = _post_mhc_ref(out_l_mut, r1_mut, fpo_mut, fc_mut)
+    ref_y_mut = (fp_mut.unsqueeze(-1) * ref_nr_mut.float()).sum(dim=1).to(torch.bfloat16)
+    ref_nn_mut = (
+        next_norm.float()
+        * (
+            ref_y_mut.float()
+            * torch.rsqrt(ref_y_mut.float().square().mean(dim=-1, keepdim=True) + layer_steered.norm_eps)
+        )
+    ).to(torch.bfloat16)
+    assert _cos_sim(nr_mut, ref_nr_mut) > 0.999
+    assert _cos_sim(nn_mut, ref_nn_mut) > 0.999
+    assert not torch.equal(nr_mut[nz_mask].view(torch.uint16), nr_mix[nz_mask].view(torch.uint16))
+    assert not torch.equal(nn_mut[nz_mask].view(torch.uint16), nn_mix[nz_mask].view(torch.uint16))

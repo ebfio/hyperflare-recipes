@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cached_property, lru_cache
 from math import prod
 import json
 from pathlib import Path
@@ -151,7 +151,7 @@ def expert_w4a8_weight_pack(experts) -> str | None:
     return None if raw is None else normalize_w4a8_weight_pack(raw)
 
 
-def _accepts_explicit_kwarg(fn, name: str) -> bool:
+def _accepts_explicit_kwarg_uncached(fn, name: str) -> bool:
     import inspect
 
     if fn is None:
@@ -164,6 +164,20 @@ def _accepts_explicit_kwarg(fn, name: str) -> bool:
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
     )
+
+
+@lru_cache(maxsize=None)
+def _accepts_explicit_kwarg_cached(fn, name: str) -> bool:
+    return _accepts_explicit_kwarg_uncached(fn, name)
+
+
+def _accepts_explicit_kwarg(fn, name: str) -> bool:
+    if fn is None:
+        return False
+    try:
+        return _accepts_explicit_kwarg_cached(fn, name)
+    except TypeError:
+        return _accepts_explicit_kwarg_uncached(fn, name)
 
 
 def _has_w4a8_canonical_presplit_constant() -> bool:

@@ -587,7 +587,7 @@ def test_weight_layout_fingerprints_reflect_memory_placement():
 
 
 def test_cute_megakernel_paths_reject_steering_fail_closed():
-    """Both full-layer and FFN-only persistent megakernel paths fail closed when steering is set."""
+    """Both full-layer and FFN-only persistent megakernel paths fail closed when steering is set with steer_enabled=False."""
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer
     from hyperflare_recipes.recipes.deepseek41.steering import LayerSteering
 
