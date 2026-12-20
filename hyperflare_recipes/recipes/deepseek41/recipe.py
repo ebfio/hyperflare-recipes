@@ -478,8 +478,6 @@ class DeepSeek41Parameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
-                raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):

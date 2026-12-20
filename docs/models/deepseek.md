@@ -107,8 +107,11 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     on unified TrellisMX 3.00 bpw TP1/2/3 exports; cannot accompany
     `--offload-max-concurrency`).
   - `--steering-sidecar PATH`: removes a layer direction from attention and
-    shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
-    (unsupported on reference SM103 preparation).
+    shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`.
+    Implemented on SM120/SM121 and on single-GPU SM103 reference preparation
+    (steered layers run unfused FP8 shared-expert projections while unsteered
+    layers retain fused MegaMoE shared experts; SM103 support is verified by CPU
+    unit tests and remains pending GB300 export and live-serving qualification).
 - **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
   On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
   placement/schedule/fusion policies derived from hardware topology and explicit
