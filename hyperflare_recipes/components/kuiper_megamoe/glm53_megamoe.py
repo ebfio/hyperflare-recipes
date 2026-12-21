@@ -63,7 +63,6 @@ TIER_NONE = -1
 # RouteArgs.flags matching glm53_route_mega.cu
 ROUTE_F_MEGA = 1 << 1
 ROUTE_F_DYNAMIC_MOVER = 1 << 4
-ROUTE_F_COUNT = 1 << 5
 ROUTE_F_TRAP_ON_TIMEOUT = 1 << 6
 
 # MegaArgs.flags matching sm100_glm53_nvfp4_mega.cuh
@@ -181,7 +180,6 @@ class MegaOut(ctypes.Structure):
         ("num_tiles", ctypes.c_void_p),
         ("task_counts", ctypes.c_void_p),
         ("tile_words", ctypes.c_void_p),
-        ("acc", ctypes.c_void_p),
     ]
 
 
@@ -680,7 +678,7 @@ def _build_cubin(
         return cubin
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    tmp = cubin.with_suffix(".cubin.tmp")
+    tmp = cubin.with_name(f"{cubin.name}.{os.getpid()}.tmp")
     cmd = [
         nvcc_bin,
         str(src_path),
@@ -696,6 +694,7 @@ def _build_cubin(
         cmd += ["--include-path", inc]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
+        tmp.unlink(missing_ok=True)
         raise RuntimeError(f"nvcc failed for {tag}:\n{res.stdout[-4000:]}\n{res.stderr[-4000:]}")
     os.replace(tmp, cubin)
     return cubin
@@ -823,6 +822,23 @@ class MegaWeightsView:
 
 class Glm53MegaRuntime:
     """Per-device Rank-0 runtime owning compiled SM103 MegaMoE + Route cubins and shared scratch buffers."""
+
+    _ZERO_RANGE_ATTRS: tuple[str, ...] = (
+        "route_scratch",
+        "values",
+        "scales",
+        "slot_gammas",
+        "row_pick",
+        "tile_expert",
+        "tile_end",
+        "num_tiles",
+        "task_counts",
+        "tile_words",
+        "error_flag",
+        "l2_acts",
+        "l2_sf",
+        "down",
+    )
 
     def __init__(
         self,
@@ -995,6 +1011,7 @@ class Glm53MegaRuntime:
             self.num_tiles = torch.zeros((2,), dtype=torch.int32, device=self.device)
             self.task_counts = torch.zeros((GLM53_TASK_COUNTS_WORDS,), dtype=torch.int32, device=self.device)
             self.tile_words = torch.zeros((2 * max_tiles,), dtype=torch.int64, device=self.device)
+            self.error_flag = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
             self.l2_acts = torch.zeros((rows, inter // 2), dtype=torch.uint8, device=self.device)
             self.l2_sf = torch.zeros((inter // 64, max_tiles * 128), dtype=torch.int32, device=self.device)
@@ -1006,6 +1023,15 @@ class Glm53MegaRuntime:
             self.map_scales = _encode_tensor_map(self.cu, u32_dt, _check_dense(self.scales, (max_tiles, hidden // 64, 512)), (128, hidden // 64, max_tiles), (512, (hidden // 64) * 512), (128, 2, 1), 0)
             self.map_l2_acts = _encode_tensor_map(self.cu, fp4_dt, _check_dense(self.l2_acts, (rows, inter // 2)), (inter, rows), (inter // 2,), (128, block_m // 2), 64)
             self.map_l2_sf = _encode_tensor_map(self.cu, u32_dt, _check_dense(self.l2_sf, (inter // 64, max_tiles * 128), 4), (max_tiles * 128, inter // 64), (max_tiles * 128 * 4,), (128, 2), 0)
+
+    def export_zero_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Return zero-initialized GPU scratch byte ranges owned by this runtime for ``.core`` export."""
+        ranges: list[tuple[int, int]] = []
+        for name in self._ZERO_RANGE_ATTRS:
+            t = getattr(self, name, None)
+            if _is_torch_tensor(t) and t.device.type == "cuda":
+                ranges.append((int(t.data_ptr()), int(t.numel() * t.element_size())))
+        return tuple(ranges)
 
     def _stream(self) -> Any:
         return self.cu.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
@@ -1033,6 +1059,12 @@ class Glm53MegaRuntime:
         wait_timeout_ns: int = 10_000_000_000,
         pdl: bool = True,
     ) -> None:
+        rflags = int(flags)
+        if (rflags & ROUTE_F_DYNAMIC_MOVER) and not (rflags & ROUTE_F_MEGA):
+            raise ValueError(
+                "launch_route: ROUTE_F_DYNAMIC_MOVER requires ROUTE_F_MEGA "
+                "(Dekker layer_epoch is closed by the paired MegaMoE launch)"
+            )
         T = int(x.shape[0])
         assert 1 <= T <= self.max_tokens and x.shape[1] == self.H and x.dtype == torch.bfloat16 and x.is_contiguous()
         mega_out = MegaOut(
@@ -1046,7 +1078,6 @@ class Glm53MegaRuntime:
             num_tiles=self.num_tiles.data_ptr(),
             task_counts=self.task_counts.data_ptr(),
             tile_words=self.tile_words.data_ptr(),
-            acc=0,
         )
         rargs = RouteArgs(
             x=x.data_ptr(),
@@ -1069,7 +1100,7 @@ class Glm53MegaRuntime:
             num_r0_experts=num_r0_experts,
             max_predict_rows=max_predict_rows,
             route_scale=float(route_scale),
-            flags=int(flags),
+            flags=rflags,
         )
         params = (ctypes.c_void_p * 1)(ctypes.addressof(rargs))
         smem = self.route_w_smem + ((T + 7) & ~7) * self.route_rowb
@@ -1095,7 +1126,6 @@ class Glm53MegaRuntime:
         y: torch.Tensor,
         *,
         tokens: int,
-        layer: int,
         shared_out: torch.Tensor | None = None,
         error_flag: torch.Tensor | None = None,
         layer_epoch: torch.Tensor | None = None,
@@ -1105,7 +1135,6 @@ class Glm53MegaRuntime:
         wait_timeout_ns: int = DEFAULT_MEGA_WAIT_TIMEOUT_MS * 1_000_000,
         pdl: bool = True,
     ) -> None:
-        del layer
         assert y.dtype == torch.bfloat16 and y.is_contiguous() and y.shape == (tokens, self.H)
         lane = validate_mega_lane_clusters(lane, self.sms)
 
@@ -1288,7 +1317,6 @@ if torch is not None:
             bound.weights,
             y,
             tokens=tokens,
-            layer=step_layer,
             shared_out=shared_out,
             error_flag=error_flag,
             layer_epoch=layer_epoch if use_dynamic_mover else None,
@@ -1375,6 +1403,9 @@ class PreparedKuiperMegaMoE:
         mover_queue_hdr: torch.Tensor | None = None,
         padding: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        eff_error_flag = error_flag
+        if eff_error_flag is None and self.bound.runtime is not None:
+            eff_error_flag = getattr(self.bound.runtime, "error_flag", None)
         return torch.ops.flare.glm53_nvfp4_megamoe(
             self.bound.handle,
             x,
@@ -1386,7 +1417,7 @@ class PreparedKuiperMegaMoE:
             global_to_r0_map,
             live_slot_map,
             shared_out,
-            error_flag,
+            eff_error_flag,
             layer_epoch,
             mover_queue_hdr,
             padding,

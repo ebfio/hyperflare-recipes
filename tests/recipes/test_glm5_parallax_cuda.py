@@ -320,7 +320,7 @@ def test_sm103_dflash2_gqa_parity_and_preallocated_cuda():
             out.stride(0), out.stride(1),
         ),
         (batch, kv_heads, block_size),
-        GQA_GROUP=gqa_group, HEAD_DIM=head_dim, SPLIT_K=split_k, num_warps=4,
+        GQA_GROUP=gqa_group, BLOCK_SIZE=block_size, HEAD_DIM=head_dim, SPLIT_K=split_k, num_warps=4,
     )
 
     # Warmup once, then verify zero GPU allocations on steady-state replay.
@@ -940,7 +940,7 @@ def test_speculative_round_predict_ring_layer_idx_alignment_cuda(tmp_path: Path)
             trtllm=trt_stub,
             grace_preformatted_trtllm=True,
         ),
-        tier_maps=(global_to_r0, global_to_r0, global_to_r0),
+        tier_maps=(global_to_r0, global_to_r0),
         shared_intermediate_size=inter,
         placement=None,
         dynamic_tier=dyn,
@@ -1146,7 +1146,6 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
         weights_view,
         y_direct,
         tokens=4,
-        layer=0,
         shared_out=shared4,
         error_flag=error_flag,
         layer_epoch=layer_epoch,

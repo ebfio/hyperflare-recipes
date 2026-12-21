@@ -177,7 +177,7 @@ def _sm103_dflash2_gqa_splitk_kernel(
         )
         return
     tl.device_assert(prop_len <= BLOCK_SIZE, "sm103_dflash2_gqa requires prop_len <= block_size")
-    eff_prop_len = tl.minimum(prop_len, BLOCK_SIZE)
+    eff_prop_len = tl.minimum(tl.maximum(prop_len, 0), BLOCK_SIZE)
 
     q_start = tl.load(QueryStartLocPtr + b).to(tl.int64)
     start_pos = tl.load(StartsPtr + b).to(tl.int64)
@@ -275,6 +275,7 @@ def _sm103_dflash2_gqa_combine_kernel(
     o_s0,
     o_s1,
     GQA_GROUP: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     SPLIT_K: tl.constexpr,
 ):
@@ -283,7 +284,8 @@ def _sm103_dflash2_gqa_combine_kernel(
     tok_i = tl.program_id(2).to(tl.int64)
 
     prop_len = tl.load(LengthsPtr + b).to(tl.int64)
-    if tok_i >= prop_len:
+    eff_prop_len = tl.minimum(tl.maximum(prop_len, 0), BLOCK_SIZE)
+    if tok_i >= eff_prop_len:
         return
     q_start = tl.load(QueryStartLocPtr + b).to(tl.int64)
 
@@ -520,6 +522,7 @@ def sm103_dflash2_gqa(
     )
     combine_opts = dict(
         GQA_GROUP=gqa_group,
+        BLOCK_SIZE=block_size,
         HEAD_DIM=head_dim,
         SPLIT_K=split_k,
         num_warps=4,
@@ -930,6 +933,7 @@ class Sm103DraftAttention:
                 ),
                 (batch, kv_heads, self.block_size),
                 GQA_GROUP=gqa_group,
+                BLOCK_SIZE=self.block_size,
                 HEAD_DIM=head_dim,
                 SPLIT_K=self.split_k,
                 num_warps=4,

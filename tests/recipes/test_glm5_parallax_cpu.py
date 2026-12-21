@@ -64,6 +64,7 @@ from hyperflare_recipes.components.three_tier_moe import (
     build_sparse_host_row_mapping,
     create_kuiper_mega_runtime,
     kuiper_mega_enabled,
+    kuiper_mega_zero_ranges,
     parallax_prefill_stager_bytes,
     parallax_prefill_stager_rows,
     resolve_tier_placement,
@@ -898,10 +899,13 @@ def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypa
     assert not hasattr(mega_mod, "ROUTE_F_WRITE_X")
     assert not hasattr(mega_mod, "ROUTE_F_PEER")
     assert not hasattr(mega_mod, "ROUTE_F_PEER_EARLY")
+    assert not hasattr(mega_mod, "ROUTE_F_COUNT")
+    mega_out_fields = [name for name, _ in mega_mod.MegaOut._fields_]
+    assert "acc" not in mega_out_fields
     route_fields = [name for name, _ in mega_mod.RouteArgs._fields_]
     assert not ({"mailbox_base", "frame_index", "frame_bytes", "tier2_map", "idsb", "gamb"} & set(route_fields))
-    assert ctypes.sizeof(mega_mod.MegaOut) == 88
-    assert ctypes.sizeof(mega_mod.RouteArgs) == 224
+    assert ctypes.sizeof(mega_mod.MegaOut) == 80
+    assert ctypes.sizeof(mega_mod.RouteArgs) == 216
 
     # FakeTensorMode validates padding shape and dtype without requiring CUDA.
     with FakeTensorMode():
@@ -1117,11 +1121,16 @@ def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
     class _FakeMegaMoE:
         def __init__(self, layer, **kw):
             self.bound = layer
-            self.calls: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+            self.calls: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]] = []
 
         def forward(self, x, router_w, correction_bias, a1_gscale, **kw):
             del router_w, correction_bias, a1_gscale
-            self.calls.append((x.clone(), None if kw.get("shared_out") is None else kw["shared_out"].clone(), kw.get("padding")))
+            self.calls.append((
+                x.clone(),
+                None if kw.get("shared_out") is None else kw["shared_out"].clone(),
+                kw.get("padding"),
+                kw.get("error_flag"),
+            ))
             return kw["shared_out"] if kw.get("shared_out") is not None else torch.zeros_like(x)
 
     fake_mega_mod = SimpleNamespace(
@@ -1208,7 +1217,7 @@ def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
                     trtllm=trt,
                     grace_preformatted_trtllm=True,
                 ),
-                tier_maps=(torch.zeros((256,), dtype=torch.int32), torch.zeros((256,), dtype=torch.int32), torch.zeros((256,), dtype=torch.int32)),
+                tier_maps=(torch.zeros((256,), dtype=torch.int32), torch.zeros((256,), dtype=torch.int32)),
                 shared_intermediate_size=2048,
                 placement=SimpleNamespace(),
                 dynamic_tier=dyn,
@@ -1250,7 +1259,7 @@ def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
         inputs=SimpleNamespace(page_tables=torch.zeros((2, 4), dtype=torch.int32)),
         inv_freq=torch.ones((32,), dtype=torch.float32),
         parallax_stager=None,
-        mega_runtime=SimpleNamespace(),
+        mega_runtime=SimpleNamespace(error_flag=torch.zeros((1,), dtype=torch.int32)),
         mega_lane_clusters=4,
         mega_steal=False,
         body_arena=None,
@@ -1272,10 +1281,11 @@ def test_speculative_round_megamoe_mover_layer_idx_and_single_mask(monkeypatch):
         x = torch.tensor([[1.0, -2.0], [3.0, -4.0], [5.0, 6.0]], dtype=torch.bfloat16)
         valid_mask = torch.tensor([True, False, True], dtype=torch.bool)
         out = moe0(x, valid_mask=valid_mask)
-        x_seen, sh_seen, pad_seen = moe0.mega_moe.calls[-1]
+        x_seen, sh_seen, pad_seen, err_seen = moe0.mega_moe.calls[-1]
         torch.testing.assert_close(x_seen, x, rtol=0, atol=0)
         assert pad_seen is not None and pad_seen.dtype == torch.uint8
         assert pad_seen.tolist() == [0, 1, 0]
+        assert err_seen is owner.mega_runtime.error_flag
         assert sh_seen is not None
         assert (sh_seen[1] == 0).all()
         torch.testing.assert_close(sh_seen[0], x[0] * 2.0, rtol=0, atol=0)
@@ -1677,7 +1687,6 @@ def test_glm5_weight_declaration_hygiene_and_grace_cute_persistent_false(monkeyp
         tier_maps=(
             torch.zeros((8,), dtype=torch.int32),
             torch.zeros((8,), dtype=torch.int32),
-            torch.zeros((8,), dtype=torch.int32),
         ),
         placement=SimpleNamespace(),
         dynamic_tier=dyn,
@@ -1712,7 +1721,6 @@ def test_glm5_weight_declaration_hygiene_and_grace_cute_persistent_false(monkeyp
             grace_preformatted_trtllm=False,
         ),
         tier_maps=(
-            torch.zeros((8,), dtype=torch.int32),
             torch.zeros((8,), dtype=torch.int32),
             torch.zeros((8,), dtype=torch.int32),
         ),
@@ -2622,13 +2630,15 @@ def test_kuiper_megamoe_coresidency_lane_and_abi_contracts():
     assert not ({"extra", "extra_done", "frame_index", "frame_bytes", "stamps", "rtx_timeout_ns"} & set(mega_fields))
     assert "wait_timeout_ns" in mega_fields
     assert ctypes.sizeof(mega_mod.MegaArgs) == 184
-    assert ctypes.sizeof(mega_mod.MegaOut) == 88
-    assert ctypes.sizeof(mega_mod.RouteArgs) == 224
+    assert ctypes.sizeof(mega_mod.MegaOut) == 80
+    assert ctypes.sizeof(mega_mod.RouteArgs) == 216
     assert not hasattr(mega_mod, "ERR_RTX_DONE_TIMEOUT")
     assert not hasattr(mega_mod, "TIER_RTX")
+    assert not hasattr(mega_mod, "ROUTE_F_COUNT")
     launch_mega_params = inspect.signature(mega_mod.Glm53MegaRuntime.launch_mega).parameters
     assert "extra_override" not in launch_mega_params
     assert "extra_done_override" not in launch_mega_params
+    assert "layer" not in launch_mega_params
     assert "wait_timeout_ns" in launch_mega_params
     assert "wait_timeout_ns" in mega_mod.PreparedKuiperMegaLayer.__dataclass_fields__
 
@@ -2794,20 +2804,13 @@ def test_parallax_stager_stage_in_flight_latch_order_and_no_unused_snap_buffers(
     assert not hasattr(stager, "_snap_cold_map")
     assert not hasattr(stager, "_snap_cold_count")
 
-    # Verify flare::kuiper_prefill_snapshot accepts None for optional cold outputs under FakeTensorMode.
-    with FakeTensorMode():
-        torch.ops.flare.kuiper_prefill_snapshot(
-            torch.empty((8,), dtype=torch.int32),
-            torch.empty((1,), dtype=torch.int32),
-            torch.empty((0,), dtype=torch.uint8),
-            torch.empty((8,), dtype=torch.int32),
-            None,
-            None,
-            None,
-            0,
-            0,
-            1,
-        )
+    # Unused standalone flare::kuiper_prefill_snapshot / flare::kuiper_prefill_exit custom ops are removed.
+    from hyperflare_recipes.components import sm103_expert_mover as mover_mod
+
+    assert not hasattr(mover_mod, "kuiper_prefill_snapshot")
+    assert not hasattr(mover_mod, "kuiper_prefill_exit")
+    assert not hasattr(torch.ops.flare, "kuiper_prefill_snapshot")
+    assert not hasattr(torch.ops.flare, "kuiper_prefill_exit")
 
     # Spy CUDA call sequence across pre-attn prefetch -> delta remap -> exit+wait for both use_pre_attn modes.
     events: list[tuple[str, object]] = []
@@ -2820,9 +2823,9 @@ def test_parallax_stager_stage_in_flight_latch_order_and_no_unused_snap_buffers(
             del qhdr, args, kwargs
             events.append(("stage_req", int(layer_idx)))
 
-        def launch_kuiper_prefill_snapshot(self, live, ep, qhdr, snap, c_ids, c_map, c_cnt, n_host, max_c):
+        def launch_kuiper_prefill_snapshot(self, live, ep, qhdr, snap):
             del live, ep, snap
-            events.append(("snapshot", int(qhdr.numel()), c_ids, c_map, c_cnt, n_host, max_c))
+            events.append(("snapshot", int(qhdr.numel())))
 
         def launch_kuiper_prefill_exit(self, ep, qhdr):
             del ep
@@ -2884,7 +2887,7 @@ def test_parallax_stager_stage_in_flight_latch_order_and_no_unused_snap_buffers(
             lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.uint8)),
         )
 
-        # Case 1: use_pre_attn=True -> latch before mark_pred; snapshot gets empty qhdr (0) + None cold outputs; exit gets full qhdr.
+        # Case 1: use_pre_attn=True -> latch before mark_pred; snapshot gets empty qhdr (0); exit gets full qhdr.
         stager.do_pre_attn_prefetch(3, _FakeCudaTensor(64), 8)
         stager.do_delta_and_remap(
             3, _FakeCudaTensor(64), None, None, None, None, None, 8, use_pre_attn=True
@@ -2893,11 +2896,11 @@ def test_parallax_stager_stage_in_flight_latch_order_and_no_unused_snap_buffers(
         names = [e[0] for e in events]
         assert names.index("latch") < names.index("mark_pred")
         snap_ev = next(e for e in events if e[0] == "snapshot")
-        assert snap_ev == ("snapshot", 0, None, None, None, 0, 0)
+        assert snap_ev == ("snapshot", 0)
         assert ("latch", QUEUE_HEADER_BYTES) in events
         assert ("exit", QUEUE_HEADER_BYTES) in events
 
-        # Case 2: use_pre_attn=False -> no pre-attn latch; snapshot gets full qhdr + None cold outputs; exit gets full qhdr.
+        # Case 2: use_pre_attn=False -> no pre-attn latch; snapshot gets full qhdr; exit gets full qhdr.
         events.clear()
         stager.do_delta_and_remap(
             3, _FakeCudaTensor(64), None, None, None, None, None, 8, use_pre_attn=False
@@ -2905,7 +2908,7 @@ def test_parallax_stager_stage_in_flight_latch_order_and_no_unused_snap_buffers(
         stager.do_exit_hbm_and_wait_stage(3, use_pre_attn=False)
         assert all(e[0] != "latch" for e in events)
         snap_ev2 = next(e for e in events if e[0] == "snapshot")
-        assert snap_ev2 == ("snapshot", QUEUE_HEADER_BYTES, None, None, None, 0, 0)
+        assert snap_ev2 == ("snapshot", QUEUE_HEADER_BYTES)
         assert ("exit", QUEUE_HEADER_BYTES) in events
     finally:
         release_mover_binding(binding_handle)
@@ -2963,3 +2966,279 @@ def test_fp8_indexer_out_validation_overlap_shape_dtype_device_stride():
             raw_k, w, b, 1e-6, positions, inv_freq, slots, cache,
             out=torch.empty((4, 128, 2), dtype=torch.bfloat16).select(-1, 0),
         )
+
+
+def test_kuiper_megamoe_error_flag_zero_ranges_route_flags_and_cubin_tmp(tmp_path: Path, monkeypatch):
+    """Verify persistent error_flag wiring/zero_ranges, fail-closed route flags, and PID-scoped cubin temp files."""
+    import os
+    from contextlib import nullcontext
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, base: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, base, require_grad=False)
+
+        @property
+        def device(self):  # type: ignore[override]
+            return SimpleNamespace(type="cuda", index=0)
+
+    class _FakeCUresult:
+        CUDA_SUCCESS = 0
+
+    class _FakeAttr:
+        CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 1
+
+    class _FakeDT:
+        CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B = 1
+        CU_TENSOR_MAP_DATA_TYPE_UINT32 = 2
+
+    class _FakeCu:
+        CUresult = _FakeCUresult
+        CUfunction_attribute = _FakeAttr
+        CUtensorMapDataType = _FakeDT
+
+        @staticmethod
+        def CUstream(s):
+            return s
+
+        @staticmethod
+        def cuModuleLoadData(_data):
+            return (0, "mod")
+
+        @staticmethod
+        def cuModuleGetFunctionCount(_mod):
+            return (0, 2)
+
+        @staticmethod
+        def cuModuleEnumerateFunctions(_n, _mod):
+            return (0, [b"glm53_mega_info", b"sm100_glm53_nvfp4_mega_impl"])
+
+        @staticmethod
+        def cuFuncGetName(fn):
+            return (0, fn)
+
+        @staticmethod
+        def cuModuleGetFunction(_mod, name):
+            return (0, name)
+
+        @staticmethod
+        def cuFuncSetAttribute(*_a):
+            return 0
+
+        @staticmethod
+        def cuLaunchKernel(fn, *_a):
+            params_addr = _a[-2]
+            arg0_ptr = ctypes.c_void_p.from_address(params_addr).value
+            buf_ptr = ctypes.c_void_p.from_address(arg0_ptr).value
+            out = (ctypes.c_int32 * 8).from_address(buf_ptr)
+            if fn == b"glm53_mega_info":
+                vals = [4096, 384, 512, ctypes.sizeof(mega_mod.MegaArgs), 128, 0, 0, 0]
+            else:
+                vals = [
+                    ctypes.sizeof(mega_mod.RouteArgs),
+                    ctypes.sizeof(mega_mod.MegaOut),
+                    1024,
+                    48,
+                    256,
+                    65536,
+                    2048,
+                    4,
+                ]
+            for i, v in enumerate(vals):
+                out[i] = v
+            return 0
+
+    dummy_cubin = tmp_path / "dummy.cubin"
+    dummy_cubin.write_bytes(b"ELF")
+    monkeypatch.setattr(mega_mod, "_load_cu_driver", lambda: _FakeCu)
+    monkeypatch.setattr(mega_mod, "_detect_sm10x_arch", lambda _d: "sm_103a")
+    monkeypatch.setattr(mega_mod, "_build_cubin", lambda **_kw: dummy_cubin)
+    monkeypatch.setattr(mega_mod, "_encode_tensor_map", lambda *_a, **_kw: SimpleNamespace(getPtr=lambda: 0))
+    monkeypatch.setattr(mega_mod.torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(mega_mod.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        mega_mod.torch.cuda,
+        "get_device_properties",
+        lambda _d: SimpleNamespace(multi_processor_count=152, major=10, minor=3),
+    )
+    monkeypatch.setattr(
+        mega_mod.torch.cuda,
+        "current_stream",
+        lambda _d=None: SimpleNamespace(cuda_stream=0, synchronize=lambda: None),
+    )
+
+    rt = mega_mod.Glm53MegaRuntime(
+        torch.device("cpu"),
+        hidden=256,
+        inter=128,
+        max_tiles=4,
+        max_tokens=16,
+        compute_sms=112,
+        build_dir=tmp_path / "build",
+    )
+    assert rt.error_flag.shape == (1,)
+    assert rt.error_flag.dtype == torch.int32
+    assert int(rt.error_flag.numel() * rt.error_flag.element_size()) == 4
+    assert int(rt.error_flag.item()) == 0
+
+    # Expose CUDA-tagged views for all runtime scratch tensors and verify export_zero_ranges includes error_flag
+    # and excludes -1-initialized src2dst.
+    for attr in (*mega_mod.Glm53MegaRuntime._ZERO_RANGE_ATTRS, "src2dst"):
+        setattr(rt, attr, _FakeCudaTensor(getattr(rt, attr)))
+    rt_ranges = rt.export_zero_ranges()
+    helper_ranges = kuiper_mega_zero_ranges(rt)
+    assert rt_ranges == helper_ranges
+    err_entry = (int(rt.error_flag.data_ptr()), 4)
+    assert err_entry in rt_ranges
+    assert int(rt.src2dst.data_ptr()) not in {ptr for ptr, _ in rt_ranges}
+
+    # PreparedKuiperMegaMoE.forward defaults error_flag to runtime.error_flag and honors explicit override.
+    seen_route_err: list[torch.Tensor | None] = []
+    seen_mega_err: list[torch.Tensor | None] = []
+
+    class _SpyRt:
+        H = mega_mod.GLM53_HIDDEN
+        sms = 112
+        error_flag = torch.zeros((1,), dtype=torch.int32)
+
+        def launch_route(self, **kw):
+            seen_route_err.append(kw.get("error_flag"))
+
+        def launch_mega(self, *_a, **kw):
+            seen_mega_err.append(kw.get("error_flag"))
+
+    spy_rt = _SpyRt()
+    layer = mega_mod.PreparedKuiperMegaLayer(runtime=spy_rt, weights=object(), lane_clusters=4)  # type: ignore[arg-type]
+    mega_moe = mega_mod.PreparedKuiperMegaMoE(layer, use_dynamic_mover=True)
+    x = torch.zeros((2, mega_mod.GLM53_HIDDEN), dtype=torch.bfloat16)
+    rw = torch.zeros((mega_mod.GLM53_EXPERTS, mega_mod.GLM53_HIDDEN), dtype=torch.bfloat16)
+    a1 = torch.ones((1,), dtype=torch.float32)
+    g2r0 = torch.arange(mega_mod.GLM53_EXPERTS, dtype=torch.int32)
+    live = torch.full((mega_mod.GLM53_EXPERTS,), -1, dtype=torch.int32)
+
+    mega_moe.forward(x, rw, None, a1, global_to_r0_map=g2r0, live_slot_map=live)
+    assert seen_route_err[-1] is spy_rt.error_flag
+    assert seen_mega_err[-1] is spy_rt.error_flag
+
+    override_err = torch.zeros((1,), dtype=torch.int32)
+    mega_moe.forward(x, rw, None, a1, global_to_r0_map=g2r0, live_slot_map=live, error_flag=override_err)
+    assert seen_route_err[-1] is override_err
+    assert seen_mega_err[-1] is override_err
+
+    # launch_route rejects ROUTE_F_DYNAMIC_MOVER without ROUTE_F_MEGA fail-closed before touching CUDA.
+    with pytest.raises(ValueError, match="ROUTE_F_DYNAMIC_MOVER requires ROUTE_F_MEGA"):
+        rt.launch_route(
+            x=torch.zeros((2, rt.H), dtype=torch.bfloat16),
+            router_w=torch.zeros((mega_mod.GLM53_EXPERTS, rt.H), dtype=torch.bfloat16),
+            correction_bias=None,
+            a1_gscale=a1,
+            layer=0,
+            route_scale=2.5,
+            flags=mega_mod.ROUTE_F_DYNAMIC_MOVER,
+        )
+
+    # Restore real _build_cubin and verify PID-scoped temp output filename before os.replace + cleanup on failure.
+    monkeypatch.undo()
+    observed_out: list[Path] = []
+
+    def _fake_nvcc_ok(cmd, **_kw):
+        out_path = Path(cmd[cmd.index("--output-file") + 1])
+        observed_out.append(out_path)
+        out_path.write_bytes(b"CUBIN_OK")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(mega_mod.subprocess, "run", _fake_nvcc_ok)
+    src_cu = tmp_path / "dummy.cu"
+    src_cu.write_text("// dummy\n")
+    built = mega_mod._build_cubin(
+        tag="test_pid",
+        src_path=src_cu,
+        hash_inputs=[b"v1"],
+        nvcc_flags=("-O3",),
+        arch="sm_103a",
+        includes=[],
+        build_dir=tmp_path / "cubin_cache",
+        nvcc="/usr/bin/nvcc",
+    )
+    assert built.is_file() and built.read_bytes() == b"CUBIN_OK"
+    assert len(observed_out) == 1
+    assert observed_out[0].name == f"test_pid.cubin.{os.getpid()}.tmp"
+    assert not observed_out[0].exists()
+
+    failed_out: list[Path] = []
+
+    def _fake_nvcc_fail(cmd, **_kw):
+        out_path = Path(cmd[cmd.index("--output-file") + 1])
+        failed_out.append(out_path)
+        out_path.write_bytes(b"PARTIAL")
+        return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+
+    monkeypatch.setattr(mega_mod.subprocess, "run", _fake_nvcc_fail)
+    with pytest.raises(RuntimeError, match="nvcc failed"):
+        mega_mod._build_cubin(
+            tag="test_pid_fail",
+            src_path=src_cu,
+            hash_inputs=[b"v2"],
+            nvcc_flags=("-O3",),
+            arch="sm_103a",
+            includes=[],
+            build_dir=tmp_path / "cubin_cache",
+            nvcc="/usr/bin/nvcc",
+        )
+    assert len(failed_out) == 1
+    assert not failed_out[0].exists()
+
+
+def test_glm5_weight_loader_skips_t2_map_persistence(monkeypatch):
+    """Verify Subtract #3: load_rank0_mlp persists only (t1_map, t3_map) and never allocates persistent t2_map."""
+    from hyperflare_recipes.components.three_tier_moe import DynamicMoverConfig, ModelTierPlacement
+    from hyperflare_recipes.recipes.glm5 import weights as glm5_weights
+
+    persisted: list[torch.Tensor] = []
+
+    def _spy_persistent_copy(t: torch.Tensor) -> torch.Tensor:
+        out = t.clone()
+        persisted.append(out)
+        return out
+
+    monkeypatch.setattr(glm5_weights, "persistent_copy", _spy_persistent_copy)
+
+    layer_place = LayerTierPlacement(
+        layer_idx=3,
+        num_experts=4,
+        tier1_hbm=(0, 2),
+        tier2_rtx=(),
+        tier3_grace=(1, 3),
+    )
+    placement = ModelTierPlacement(
+        layers={3: layer_place},
+        num_experts=4,
+        dynamic_mover=DynamicMoverConfig(enabled=False),
+    )
+    loader = object.__new__(glm5_weights.Glm5WeightLoader)
+    loader.device = torch.device("cpu")
+    loader.placement = placement
+    loader.grace_preformatted_trtllm = False
+    loader.model_config = SimpleNamespace(
+        mlp_layer_types=("dense", "dense", "dense", "sparse"),
+        moe_intermediate_size=16,
+        n_shared_experts=1,
+    )
+    loader._load_target_linear_group = lambda *_a, **_kw: torch.zeros((32, 16), dtype=torch.bfloat16)
+    loader._load_target_linear = lambda *_a, **_kw: torch.zeros((16, 16), dtype=torch.bfloat16)
+    loader.load_tensor = lambda name, dtype=None: (
+        torch.zeros((4, 16), dtype=torch.bfloat16)
+        if name.endswith("gate.weight")
+        else torch.zeros((4,), dtype=torch.float32)
+    )
+    loader._read_raw_nvfp4_subset = lambda *_a, **_kw: None
+
+    moe_w = loader.load_rank0_mlp(3, is_mtp=False)
+    assert isinstance(moe_w, glm5_weights.ThreeTierMoEWeights)
+    assert len(persisted) == 2
+    assert len(moe_w.tier_maps) == 2
+    t1_map, t3_map = moe_w.tier_maps
+    assert t1_map is persisted[0]
+    assert t3_map is persisted[1]
+    assert t1_map.tolist() == [0, -1, 1, -1]
+    assert t3_map.tolist() == [-1, 0, -1, 1]

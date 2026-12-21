@@ -118,67 +118,6 @@ def _fake_kuiper_epoch_exit(dependency, layer_epoch, binding_handle) -> None:
     pass
 
 
-@torch.library.custom_op(
-    "flare::kuiper_prefill_snapshot",
-    mutates_args=("layer_epoch", "queue_header", "out_live_snapshot", "out_cold_ids", "out_cold_map", "out_cold_count"),
-)
-def kuiper_prefill_snapshot(
-    live_slot_map: torch.Tensor,
-    layer_epoch: torch.Tensor,
-    queue_header: torch.Tensor,
-    out_live_snapshot: torch.Tensor,
-    out_cold_ids: torch.Tensor | None,
-    out_cold_map: torch.Tensor | None,
-    out_cold_count: torch.Tensor | None,
-    num_host_experts: int,
-    max_cold: int,
-    binding_handle: int,
-) -> None:
-    _resolve_mover_binding(binding_handle).launch_kuiper_prefill_snapshot(
-        live_slot_map,
-        layer_epoch,
-        queue_header,
-        out_live_snapshot,
-        out_cold_ids,
-        out_cold_map,
-        out_cold_count,
-        int(num_host_experts),
-        int(max_cold),
-    )
-
-
-@kuiper_prefill_snapshot.register_fake
-def _fake_kuiper_prefill_snapshot(
-    live_slot_map,
-    layer_epoch,
-    queue_header,
-    out_live_snapshot,
-    out_cold_ids,
-    out_cold_map,
-    out_cold_count,
-    num_host_experts,
-    max_cold,
-    binding_handle,
-) -> None:
-    pass
-
-
-@torch.library.custom_op("flare::kuiper_prefill_exit", mutates_args=("layer_epoch", "queue_header"))
-def kuiper_prefill_exit(
-    dependency: torch.Tensor,
-    layer_epoch: torch.Tensor,
-    queue_header: torch.Tensor,
-    binding_handle: int,
-) -> None:
-    del dependency
-    _resolve_mover_binding(binding_handle).launch_kuiper_prefill_exit(layer_epoch, queue_header)
-
-
-@kuiper_prefill_exit.register_fake
-def _fake_kuiper_prefill_exit(dependency, layer_epoch, queue_header, binding_handle) -> None:
-    pass
-
-
 @dataclass(frozen=True)
 class PredictorConfig:
     """Parameters for the inline on-GPU decayed-miss routing predictor.

@@ -59,7 +59,7 @@ class ThreeTierMoEWeights:
     shared_intermediate_size: int
     tier1_hbm: object | None
     tier3_grace: GraceTier3Experts | None
-    tier_maps: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    tier_maps: tuple[torch.Tensor, torch.Tensor]
     placement: LayerTierPlacement
     dynamic_tier: KuiperDynamicTier | None = None
 
@@ -769,10 +769,9 @@ class Glm5WeightLoader(DirectWeightLoader):
                     )
                 del raw_t3, w13, s13, w2, s2
 
-        t1_map, t2_map, t3_map = layer_place.remap_tables(self.device)
-        t1_map = persistent_copy(t1_map)
-        t2_map = persistent_copy(t2_map)
-        t3_map = persistent_copy(t3_map)
+        t1_map, _, t3_map = layer_place.remap_tables("cpu")
+        t1_map = persistent_copy(t1_map.to(self.device))
+        t3_map = persistent_copy(t3_map.to(self.device))
         return ThreeTierMoEWeights(
             router=router,
             correction_bias=bias,
@@ -780,7 +779,7 @@ class Glm5WeightLoader(DirectWeightLoader):
             shared_intermediate_size=shared_inter,
             tier1_hbm=tier1_hbm,
             tier3_grace=tier3_grace,
-            tier_maps=(t1_map, t2_map, t3_map),
+            tier_maps=(t1_map, t3_map),
             placement=layer_place,
             dynamic_tier=dynamic_tier,
         )

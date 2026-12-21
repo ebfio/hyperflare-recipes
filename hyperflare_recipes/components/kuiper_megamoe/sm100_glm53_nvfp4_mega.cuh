@@ -1099,15 +1099,23 @@ sm100_glm53_nvfp4_mega_impl(
 
         // All GEMM1 + GEMM2 weight reads on this CTA are complete.
         // If SM103 dynamic mover RCU epoch is bound, the last CTA exiting GEMM closes the epoch (odd -> even).
-        if (args.layer_epoch != nullptr and epilogue_warp_idx == 0 and lane_idx == 0) {
-            uint32_t done_ctas = ptx::atomic_add(args.task_counts + kGemmDoneCtaWord, 1u);
-            if (done_ctas == kNumSMs - 1u) {
-                asm volatile("fence.acq_rel.gpu;" ::: "memory");
-                uint32_t old_ep = 0u;
+        if (args.layer_epoch != nullptr) {
+            bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
+            if (epilogue_warp_idx == 0 and lane_idx == 0) {
+                __threadfence();
+                uint32_t done_ctas = 0u;
                 asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
-                             : "=r"(old_ep)
-                             : "l"(args.layer_epoch)
+                             : "=r"(done_ctas)
+                             : "l"(args.task_counts + kGemmDoneCtaWord)
                              : "memory");
+                if (done_ctas == kNumSMs - 1u) {
+                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+                    uint32_t old_ep = 0u;
+                    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                 : "=r"(old_ep)
+                                 : "l"(args.layer_epoch)
+                                 : "memory");
+                }
             }
         }
 

@@ -163,6 +163,8 @@ def kuiper_mega_zero_ranges(runtime) -> tuple[tuple[int, int], ...]:
     """Return zero-initialized GPU scratch byte ranges owned by ``Glm53MegaRuntime`` for ``.core`` export."""
     if runtime is None:
         return ()
+    if hasattr(runtime, "export_zero_ranges"):
+        return tuple(runtime.export_zero_ranges())
     names = (
         "route_scratch",
         "values",
@@ -174,6 +176,7 @@ def kuiper_mega_zero_ranges(runtime) -> tuple[tuple[int, int], ...]:
         "num_tiles",
         "task_counts",
         "tile_words",
+        "error_flag",
         "l2_acts",
         "l2_sf",
         "down",
@@ -1649,11 +1652,6 @@ class ParallaxPrefillStager:
                 dyn.layer_epoch,
                 qhdr,
                 self.live_snapshot,
-                None,
-                None,
-                None,
-                0,
-                0,
             )
         else:
             self.live_snapshot[: dyn.num_r0_experts].copy_(dyn.live_slot_map)
@@ -2022,7 +2020,7 @@ class PreparedThreeTierMoE:
         self.use_pre_attn_prefetch = bool(
             self.use_parallax_prefill and tokens >= PARALLAX_PREFILL_PRE_ATTN_MIN_TOKENS
         )
-        self.tier1_map, _, self.tier3_map = weights.tier_maps
+        self.tier1_map, self.tier3_map = weights.tier_maps
 
         # Shared MLP is used across ALL modes (including MegaMoE fused epilogue!).
         if examples is not None:
@@ -2050,6 +2048,7 @@ class PreparedThreeTierMoE:
         # Mode 1: Standalone 1-GPU SM103 MegaMoE for TP1 decode (M <= 64).
         self.mega_moe = None
         self.mega_layer = None
+        self.mega_error_flag: torch.Tensor | None = None
         self.a1_gscale = (
             weights.tier1_hbm.input_global_scale
             if isinstance(weights.tier1_hbm, TrtllmNvfp4Experts)
@@ -2107,6 +2106,7 @@ class PreparedThreeTierMoE:
                 self.mega_layer,
                 use_dynamic_mover=True,
             )
+            self.mega_error_flag = getattr(mega_runtime, "error_flag", None)
             self.router_proj = None
             self.router = None
             self.tier1 = None
@@ -2269,6 +2269,7 @@ class PreparedThreeTierMoE:
                 global_to_r0_map=dyn.global_to_r0_map,
                 live_slot_map=dyn.live_slot_map,
                 shared_out=sh_in,
+                error_flag=self.mega_error_flag,
                 layer_epoch=dyn.layer_epoch,
                 mover_queue_hdr=dyn.queue_header,
                 padding=padding,

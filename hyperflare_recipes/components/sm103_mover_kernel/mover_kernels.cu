@@ -668,6 +668,12 @@ __global__ void sm103_wait_stage_complete_kernel(
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                      : "=r"(running) : "l"(&queue_hdr->worker_running) : "memory");
         if (running == 0u) {
+            // Re-check done_seq once after observing worker exit: the worker release-stores
+            // done_seq = seq before clearing worker_running = 0, so a waiter that raced between
+            // the two loads must still observe completion instead of falsely trapping.
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                         : "=r"(done) : "l"(&slot->done_seq) : "memory");
+            if (done == seq) break;
             // Persistent worker exited mid-stage before completing seq; fail closed instead of
             // executing downstream MoE against unstaged arena memory.
             __trap();
@@ -3182,12 +3188,7 @@ __global__ void sm103_kuiper_prefill_snapshot_kernel(
     uint32_t* __restrict__ layer_epoch,
     MoverQueueHeader* __restrict__ queue_hdr,
     int32_t* __restrict__ out_live_snapshot,
-    int32_t* __restrict__ out_cold_ids,
-    int32_t* __restrict__ out_cold_map,
-    int32_t* __restrict__ out_cold_count,
-    uint32_t num_r0_experts,
-    uint32_t num_host_experts,
-    uint32_t max_cold
+    uint32_t num_r0_experts
 ) {
     if (blockIdx.x != 0) return;
     if (threadIdx.x == 0) {
@@ -3212,22 +3213,6 @@ __global__ void sm103_kuiper_prefill_snapshot_kernel(
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        if (out_cold_ids != nullptr && out_cold_map != nullptr && out_cold_count != nullptr) {
-            uint32_t c = 0u;
-            for (uint32_t e = 0u; e < num_host_experts; ++e) {
-                if (out_live_snapshot[e] < 0 && c < max_cold) {
-                    out_cold_ids[c] = static_cast<int32_t>(e);
-                    out_cold_map[e] = static_cast<int32_t>(c);
-                    c += 1u;
-                } else {
-                    out_cold_map[e] = -1;
-                }
-            }
-            for (uint32_t k = c; k < max_cold; ++k) {
-                out_cold_ids[k] = 0;
-            }
-            *out_cold_count = static_cast<int32_t>(c);
-        }
         asm volatile("fence.acq_rel.gpu;" ::: "memory");
     }
 }
@@ -3329,37 +3314,13 @@ void launch_kuiper_prefill_snapshot(
     torch::Tensor live_slot_map,
     torch::Tensor layer_epoch,
     torch::Tensor queue_header,
-    torch::Tensor out_live_snapshot,
-    c10::optional<torch::Tensor> out_cold_ids = c10::nullopt,
-    c10::optional<torch::Tensor> out_cold_map = c10::nullopt,
-    c10::optional<torch::Tensor> out_cold_count = c10::nullopt,
-    int num_host_experts = 0,
-    int max_cold = 0
+    torch::Tensor out_live_snapshot
 ) {
     TORCH_CHECK(live_slot_map.is_cuda() && live_slot_map.scalar_type() == torch::kInt && live_slot_map.is_contiguous());
     TORCH_CHECK(layer_epoch.is_cuda() && layer_epoch.is_contiguous() && layer_epoch.numel() >= 1);
     TORCH_CHECK(out_live_snapshot.is_cuda() && out_live_snapshot.scalar_type() == torch::kInt && out_live_snapshot.is_contiguous());
     const uint32_t num_r0 = static_cast<uint32_t>(live_slot_map.numel());
     TORCH_CHECK(out_live_snapshot.numel() >= static_cast<int64_t>(num_r0));
-    const bool has_cold_ids = out_cold_ids.has_value() && out_cold_ids->defined() && out_cold_ids->numel() > 0;
-    const bool has_cold_map = out_cold_map.has_value() && out_cold_map->defined() && out_cold_map->numel() > 0;
-    const bool has_cold_cnt = out_cold_count.has_value() && out_cold_count->defined() && out_cold_count->numel() > 0;
-    const bool want_cold = has_cold_ids || has_cold_map || has_cold_cnt;
-    int32_t* cold_ids_ptr = nullptr;
-    int32_t* cold_map_ptr = nullptr;
-    int32_t* cold_cnt_ptr = nullptr;
-    if (want_cold) {
-        TORCH_CHECK(has_cold_ids && has_cold_map && has_cold_cnt,
-                    "out_cold_ids, out_cold_map, and out_cold_count must all be provided or all omitted/empty");
-        TORCH_CHECK(out_cold_ids->is_cuda() && out_cold_ids->scalar_type() == torch::kInt && out_cold_ids->is_contiguous());
-        TORCH_CHECK(out_cold_map->is_cuda() && out_cold_map->scalar_type() == torch::kInt && out_cold_map->is_contiguous());
-        TORCH_CHECK(out_cold_count->is_cuda() && out_cold_count->scalar_type() == torch::kInt && out_cold_count->is_contiguous());
-        TORCH_CHECK(num_host_experts > 0 && static_cast<uint32_t>(num_host_experts) <= num_r0);
-        TORCH_CHECK(max_cold > 0 && out_cold_ids->numel() >= max_cold && out_cold_map->numel() >= num_host_experts);
-        cold_ids_ptr = out_cold_ids->data_ptr<int32_t>();
-        cold_map_ptr = out_cold_map->data_ptr<int32_t>();
-        cold_cnt_ptr = out_cold_count->data_ptr<int32_t>();
-    }
     MoverQueueHeader* hdr_ptr = nullptr;
     if (queue_header.numel() > 0) {
         TORCH_CHECK(queue_header.is_cuda() && queue_header.is_contiguous());
@@ -3373,12 +3334,7 @@ void launch_kuiper_prefill_snapshot(
         reinterpret_cast<uint32_t*>(layer_epoch.data_ptr()),
         hdr_ptr,
         out_live_snapshot.data_ptr<int32_t>(),
-        cold_ids_ptr,
-        cold_map_ptr,
-        cold_cnt_ptr,
-        num_r0,
-        want_cold ? static_cast<uint32_t>(num_host_experts) : 0u,
-        want_cold ? static_cast<uint32_t>(max_cold) : 0u
+        num_r0
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -3457,12 +3413,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("queue_header"));
     m.def("launch_kuiper_prefill_snapshot", &flare::sm103_mover::launch_kuiper_prefill_snapshot,
           py::arg("live_slot_map"), py::arg("layer_epoch"), py::arg("queue_header"),
-          py::arg("out_live_snapshot"),
-          py::arg("out_cold_ids") = py::none(),
-          py::arg("out_cold_map") = py::none(),
-          py::arg("out_cold_count") = py::none(),
-          py::arg("num_host_experts") = 0,
-          py::arg("max_cold") = 0);
+          py::arg("out_live_snapshot"));
     m.def("launch_kuiper_prefill_exit", &flare::sm103_mover::launch_kuiper_prefill_exit);
     m.def("scalar_swap_desc_bytes", &flare::sm103_mover::scalar_swap_desc_bytes);
     m.def("layer_desc_bytes", &flare::sm103_mover::layer_desc_bytes);

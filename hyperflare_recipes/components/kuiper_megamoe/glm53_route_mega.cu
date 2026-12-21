@@ -71,7 +71,6 @@ constexpr int32_t TIER_GRACE = 2;
 enum : uint32_t {
     F_MEGA = 1u << 1,             // build two-part MegaMoE task table + quantize + launch_dependents
     F_DYNAMIC_MOVER = 1u << 4,    // Dekker RCU enter + snapshot live_slot_map + predict_ring offload
-    F_COUNT = 1u << 5,            // accumulate per-expert route counts into acc[256]
     F_TRAP_ON_TIMEOUT = 1u << 6,  // trap on wait timeout after setting error_flag (default in production)
 };
 
@@ -123,9 +122,8 @@ struct MegaOut {
     int32_t* num_tiles;       // [2] {nh, ng}
     uint32_t* task_counts;    // [192] MegaMoE counters + kGemmDoneCtaWord (160)
     uint64_t* tile_words;     // [2 * MAX_TILES] completion bitmasks
-    unsigned long long* acc;  // [E] optional route hit counters, or null
 };
-static_assert(sizeof(MegaOut) == 88, "MegaOut ABI size mismatch");
+static_assert(sizeof(MegaOut) == 80, "MegaOut ABI size mismatch");
 
 struct RouteArgs {
     // Model inputs & router parameters
@@ -161,7 +159,7 @@ struct RouteArgs {
     float route_scale;                // GLM-5.3 routed_scaling_factor (e.g. 2.5f)
     uint32_t flags;                   // F_* bitmask
 };
-static_assert(sizeof(RouteArgs) == 224, "RouteArgs ABI size mismatch");
+static_assert(sizeof(RouteArgs) == 216, "RouteArgs ABI size mismatch");
 
 #if defined(__CUDACC__)
 
@@ -423,7 +421,8 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
     if (dyn_mover) {
         if (first) {
             // Dekker half 1: mark layer ACTIVE (even -> odd) + fence.sc.gpu before reading live_slot_map.
-            if (t == 0 && a.layer_epoch != nullptr) {
+            // Only open when paired with F_MEGA so the subsequent MegaMoE launch deterministically closes it.
+            if (t == 0 && mega && a.layer_epoch != nullptr) {
                 uint32_t old_ep = 0u;
                 asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                              : "=r"(old_ep)
@@ -567,9 +566,6 @@ __device__ __forceinline__ void token(const RouteArgs& a, char* sm) {
 
         if (pick && mega && a.m.slot_gammas != nullptr) {
             a.m.slot_gammas[tok * TOPK + lane] = wgt;
-        }
-        if (pick && !pad && (a.flags & F_COUNT) != 0u && a.m.acc != nullptr) {
-            atomicAdd(a.m.acc + pos, 1ull);
         }
 
         // Wait for all token blocks to publish their Top-8 picks into OFF_SID.
@@ -819,15 +815,6 @@ glm53_route_mega_kernel(const kuiper_route::RouteArgs a) {
                     for (int i = t; i < a.T * kuiper_route::TOPK; i += kuiper_route::THREADS) {
                         a.m.src2dst[i] = -1;
                     }
-                }
-            } else if ((a.flags & kuiper_route::F_DYNAMIC_MOVER) != 0u && a.layer_epoch != nullptr) {
-                if (t == 0) {
-                    asm volatile("fence.acq_rel.gpu;" ::: "memory");
-                    uint32_t old_ep = 0u;
-                    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
-                                 : "=r"(old_ep)
-                                 : "l"(a.layer_epoch)
-                                 : "memory");
                 }
             }
         }
