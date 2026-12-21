@@ -97,51 +97,6 @@ class Rank0ModelWeights:
     draft: object | None = None
 
 
-def quantize_mtp_layer_experts_2d_cpu(
-    raw_experts: dict[str, torch.Tensor],
-    *,
-    layer_idx: int = 78,
-    num_experts: int = 256,
-    hidden_size: int = 6144,
-    intermediate_size: int = 2048,
-) -> dict[str, torch.Tensor]:
-    """Standalone CPU 2D BF16 -> NVFP4 converter for ``model.layers.{layer_idx}.mlp.experts.{0..E-1}``.
-
-    Produces ModelOpt-compatible per-expert tensors where ``gate_proj.weight_scale_2 == up_proj.weight_scale_2``
-    holds identically for every expert. Used directly by offline CPU unit tests and reference checks.
-    """
-    out: dict[str, torch.Tensor] = {}
-    base = f"model.layers.{layer_idx}.mlp.experts"
-    for e in range(num_experts):
-        prefix = f"{base}.{e}"
-        up_bf16 = raw_experts[f"{prefix}.up_proj.weight"]
-        gate_bf16 = raw_experts[f"{prefix}.gate_proj.weight"]
-        down_bf16 = raw_experts[f"{prefix}.down_proj.weight"]
-        if (
-            up_bf16.shape != (intermediate_size, hidden_size)
-            or gate_bf16.shape != (intermediate_size, hidden_size)
-            or down_bf16.shape != (hidden_size, intermediate_size)
-        ):
-            raise ValueError(f"{prefix}: unexpected 2D BF16 expert tensor geometry")
-        w13, s13, w2, s2, g13, g2 = quantize_bf16_expert_2d(
-            up_bf16.cpu(),
-            gate_bf16.cpu(),
-            down_bf16.cpu(),
-        )
-        g13_t = torch.tensor(g13, dtype=torch.float32)
-        g2_t = torch.tensor(g2, dtype=torch.float32)
-        out[f"{prefix}.up_proj.weight"] = w13[:intermediate_size].contiguous()
-        out[f"{prefix}.up_proj.weight_scale"] = s13[:intermediate_size].contiguous()
-        out[f"{prefix}.up_proj.weight_scale_2"] = g13_t.clone()
-        out[f"{prefix}.gate_proj.weight"] = w13[intermediate_size:].contiguous()
-        out[f"{prefix}.gate_proj.weight_scale"] = s13[intermediate_size:].contiguous()
-        out[f"{prefix}.gate_proj.weight_scale_2"] = g13_t.clone()
-        out[f"{prefix}.down_proj.weight"] = w2.contiguous()
-        out[f"{prefix}.down_proj.weight_scale"] = s2.contiguous()
-        out[f"{prefix}.down_proj.weight_scale_2"] = g2_t
-    return out
-
-
 def _dequantize_nvfp4_linear_gpu(
     packed_u8: torch.Tensor,
     scales_e4m3: torch.Tensor,
@@ -638,20 +593,16 @@ class Glm5WeightLoader(DirectWeightLoader):
             for t in (global_to_r0_map, live_slot_map, slot_owner, layer_epoch, host_scalars):
                 record_numeric_tensor(t)
 
-            if tier3_grace.grace_preformatted_trtllm and tier3_grace.trtllm is not None:
-                host_planes = (
-                    tier3_grace.trtllm.w13,
-                    tier3_grace.trtllm.w13_scale,
-                    tier3_grace.trtllm.w2,
-                    tier3_grace.trtllm.w2_scale,
+            if not (tier3_grace.grace_preformatted_trtllm and tier3_grace.trtllm is not None):
+                raise RuntimeError(
+                    f"layer {layer_idx}: dynamic_mover requires preformatted TRT-LLM Grace Tier-3 experts"
                 )
-            else:
-                host_planes = (
-                    tier3_grace.cute.w13,
-                    tier3_grace.cute.scale_storage[0],
-                    tier3_grace.cute.w2,
-                    tier3_grace.cute.scale_storage[1],
-                )
+            host_planes = (
+                tier3_grace.trtllm.w13,
+                tier3_grace.trtllm.w13_scale,
+                tier3_grace.trtllm.w2,
+                tier3_grace.trtllm.w2_scale,
+            )
             plane_row_bytes = tuple(int(p.stride(0) * p.element_size()) for p in host_planes)
             dynamic_tier = KuiperDynamicTier(
                 global_to_r0_map=global_to_r0_map,

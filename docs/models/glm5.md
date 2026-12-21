@@ -37,7 +37,16 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
   Because `glm53_route_mega_kernel` launches `48 + T` co-resident CTAs with
   cross-CTA barriers, `kuiper_megamoe` requires at least `48 + max_tokens`
   (`112` for default `M <= 64`) even compute SMs (after subtracting any
-  persistent mover worker SMs). Passing `--no-mega-moe` falls back to per-shape
+  persistent mover worker SMs), while `sm100_glm53_nvfp4_mega_impl` derives
+  `num_sms = gridDim.x` and `num_clusters = gridDim.x / 2` at runtime (requiring
+  only `2 * (lane_clusters + 1)` SMs rather than baking export-device SM count
+  into the cubin) so runtime grid clamping works across SM103 partitions. Both
+  launches record their true `min_compute_sms` floor during CUDA graph capture
+  via `require_min_compute_sms` (`48 + T`, up to `112` for `M <= 64`, for
+  routing and `2 * (lane_clusters + 1)` for MegaMoE). Internal wait timeouts
+  fail closed by recording fault bits into the plain device `error_flag`
+  bitmask (`.sys` release) and executing `trap;` (`DEFAULT_MEGA_TRAP_ON_TIMEOUT
+  = True`). Passing `--no-mega-moe` falls back to per-shape
   TRT-LLM tier runners (`hbm` and `cold_direct`), whose additional metadata and
   graph state cap default `134 HBM / 122 Grace` legacy MTP on a 256 GiB GB300 at
   `--max-concurrency 15` (use `--max-concurrency 15`, `--online-mxfp8`, or a
@@ -60,12 +69,12 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
   `49,167` pages / `3,146,688` tokens at `3,494,144 B/page` with default L=78
   shared-index MTP). Explicit `--pages` values exceeding the 160 GiB CoreStorage
   VA window fail fast with `UsageError` during preparation.
-- **MegaMoE JIT C++ header overrides (build-time only):** `kuiper_megamoe`
-  auto-discovers DeepGEMM and CUTLASS/CuTe C++ headers from installed packages
-  (`deep_gemm`, `flashinfer`, `cutlass_library`) and standard system include
-  directories when invoking `nvcc`, and honors optional colon-separated
-  `DEEP_GEMM_INCLUDE` / `CUTLASS_INCLUDE` environment variables as build-time
-  header search overrides (no runtime behavior toggles).
+- **MegaMoE JIT C++ header discovery:** `kuiper_megamoe` auto-discovers
+  DeepGEMM and CUTLASS/CuTe C++ headers from installed packages (`deep_gemm`,
+  `flashinfer`, `cutlass_library`) and standard system include directories
+  (`/opt/deep_gemm/include`, `/usr/local/include/deep_gemm`,
+  `/opt/cutlass/include`) when invoking `nvcc` (no custom environment-variable
+  overrides).
 
 ## Speculative decoding
 

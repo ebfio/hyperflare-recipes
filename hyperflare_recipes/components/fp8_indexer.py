@@ -553,6 +553,10 @@ def rope_index_queries(
     rows, heads, width = queries.shape
     if (heads, width) != (GLM_DSA_INDEX_HEADS, GLM_DSA_INDEX_DIM):
         raise ValueError(f"GlmMoeDsa index queries require [rows, 32, 128], got {tuple(queries.shape)}")
+    if queries.stride(-1) != 1:
+        raise ValueError(
+            f"rope_index_queries requires inner-contiguous queries (stride(-1) == 1), got {queries.stride(-1)}"
+        )
     if out is not None:
         _validate_distinct_out(out, queries, fn_name="rope_index_queries")
     if queries.device.type != "cuda":
@@ -601,6 +605,10 @@ def norm_rope_and_write_fp8_index_keys(
     rows, width = raw_keys.shape
     if width != GLM_DSA_INDEX_DIM:
         raise ValueError(f"GlmMoeDsa index keys require width 128, got {width}")
+    if raw_keys.stride(-1) != 1:
+        raise ValueError(
+            f"norm_rope_and_write_fp8_index_keys requires inner-contiguous raw_keys (stride(-1) == 1), got {raw_keys.stride(-1)}"
+        )
     if out is not None:
         _validate_distinct_out(out, raw_keys, fn_name="norm_rope_and_write_fp8_index_keys")
     if raw_keys.device.type != "cuda":
@@ -710,16 +718,17 @@ class PreparedGlmDsaFP8Indexer:
         self,
         weights: dict[str, object],
         source: torch.Tensor,
-        query_latent: torch.Tensor,
+        query_latent: torch.Tensor | None,
         cache: torch.Tensor,
-        pages: torch.Tensor,
-        lengths: torch.Tensor,
+        pages: torch.Tensor | None,
+        lengths: torch.Tensor | None,
         inv_freq: torch.Tensor,
         *,
         mode: str,
         eps: float = 1e-6,
         topk: int = GLM_DSA_TOPK,
         attention_scaling: float = 1.0,
+        keys_only: bool = False,
         session,
         name: str,
         workspace,
@@ -733,22 +742,39 @@ class PreparedGlmDsaFP8Indexer:
         self.eps = float(eps)
         self.topk = int(topk)
         self.attention_scaling = float(attention_scaling)
+        self.keys_only = bool(keys_only)
         self.inv_freq = inv_freq
         self.k_norm_weight = weights["indexer.k_norm.weight"]
         self.k_norm_bias = weights["indexer.k_norm.bias"]
         self.cache = cache.view(-1, 64 * 132)
 
-        self.q_buf = declaration_tensor(examples, "glm5.idx.q_buf", (rows, 32 * 128), torch.bfloat16, device)
         self.k_buf = declaration_tensor(examples, "glm5.idx.k_buf", (rows, 128), torch.bfloat16, device)
+        self.wk = prepare_projection(
+            source, weights["indexer.wk"], self.k_buf,
+            session=session, name=f"{name}.wk", workspace=workspace, activation_mode="auto",
+        ).functional(session=session)
+
+        if self.keys_only:
+            self.q_buf = None
+            self.w_buf = None
+            self.wq_b = None
+            self.weights_proj = None
+            self.slices = ()
+            self.selectors = []
+            register_finalizer(session, self._release_examples)
+            return
+
+        if query_latent is None or pages is None or lengths is None:
+            raise ValueError(
+                "PreparedGlmDsaFP8Indexer(keys_only=False) requires query_latent, pages, and lengths"
+            )
+
+        self.q_buf = declaration_tensor(examples, "glm5.idx.q_buf", (rows, 32 * 128), torch.bfloat16, device)
         self.w_buf = declaration_tensor(examples, "glm5.idx.w_buf", (rows, 32), torch.bfloat16, device)
 
         self.wq_b = prepare_projection(
             query_latent, weights["indexer.wq_b"], self.q_buf,
             session=session, name=f"{name}.wq_b", workspace=workspace, activation_mode="auto",
-        ).functional(session=session)
-        self.wk = prepare_projection(
-            source, weights["indexer.wk"], self.k_buf,
-            session=session, name=f"{name}.wk", workspace=workspace, activation_mode="auto",
         ).functional(session=session)
         self.weights_proj = prepare_projection(
             source, weights["indexer.weights_proj"], self.w_buf,
@@ -826,6 +852,10 @@ class PreparedGlmDsaFP8Indexer:
         pages: torch.Tensor,
         visible_lengths: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.keys_only or self.wq_b is None or self.weights_proj is None or not self.selectors:
+            raise RuntimeError(
+                "PreparedGlmDsaFP8Indexer(keys_only=True) only supports write_keys_only(); full selection is disabled"
+            )
         rows = source.shape[0]
         raw_q = self.wq_b(query_latent).view(rows, 32, 128)
         raw_w = self.weights_proj(source)

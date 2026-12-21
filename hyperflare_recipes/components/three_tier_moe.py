@@ -52,7 +52,7 @@ _TRTLLM_RUNNERS: WeakHandleRegistry[PreparedTrtllmTierRunner] = WeakHandleRegist
 _PARALLAX_STAGERS: WeakHandleRegistry[ParallaxPrefillStager] = WeakHandleRegistry("Parallax prefill stager")
 
 PARALLAX_PREFILL_PRE_ATTN_MIN_TOKENS = 1024
-PARALLAX_PREFILL_PRE_ATTN_SAMPLE_TOKENS = 2048
+PARALLAX_PREFILL_PRE_ATTN_SAMPLE_TOKENS = 512
 PARALLAX_BODY_ARENA_BYTES = 128 * 1024 * 1024  # 128 MiB shared FlashInfer DA + pre-attn scratch arena
 
 
@@ -1401,7 +1401,7 @@ class ParallaxPrefillStager:
     Built for single-GPU GB300 TP1 Parallax where Grace backing experts are stored directly in
     ``TrtllmNvfp4Experts`` ``MajorK + F8_128x4`` layout.
 
-    * Pre-attention (``M >= 1024``): subsamples up to 2048 rows, predicts cold experts, and
+    * Pre-attention (``M >= 1024``): subsamples up to 512 rows, predicts cold experts, and
       dispatches selective TMA staging to the 8-SM mover while MLA attention runs.
     * Post-attention: snapshots ``live_slot_map`` under Dekker RCU, compacts only unpredicted
       delta cold experts into ``[pred_count..total_count-1]``, dispatches delta TMA overlapping

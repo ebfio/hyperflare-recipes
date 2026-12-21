@@ -40,6 +40,35 @@ try:
 except ImportError:  # Allow offline CPU math/layout/ABI verification on torch-less workstations
     torch = None  # type: ignore[assignment]
 
+try:
+    from b12x._lib.utils import device as _b12x_device
+except ImportError:  # Allow offline CPU math/layout/ABI verification without b12x installed
+    _b12x_device = None
+
+
+def require_min_compute_sms(
+    required_sms: int,
+    *,
+    device: Any = None,
+    stream: Any = None,
+    available_sms: int | None = None,
+    owner: str = "Glm53MegaMoE",
+) -> None:
+    """Enforce active SM co-residency and record ``min_compute_sms`` during CUDA graph capture."""
+    mod = _b12x_device
+    if mod is None:
+        try:
+            from b12x._lib.utils import device as mod
+        except ImportError:
+            return
+    mod.require_min_compute_sms(
+        required_sms,
+        device=device,
+        stream=stream,
+        available_sms=available_sms,
+        owner=owner,
+    )
+
 HERE = Path(__file__).resolve().parent
 
 # ---- GLM-5.3 Geometry & ABI Constants ---------------------------------------------------------------
@@ -599,12 +628,6 @@ def resolve_nvcc(nvcc: str | None = None) -> str:
 def discover_deepgemm_includes() -> list[str]:
     """Locate DeepGEMM + CUTLASS/CuTe header directories WITHOUT importing vLLM."""
     candidates: list[Path] = []
-    for env_key in ("DEEP_GEMM_INCLUDE", "CUTLASS_INCLUDE"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            for p in val.split(os.pathsep):
-                if p:
-                    candidates.append(Path(p))
 
     # Prefer DeepGEMM's self-contained include tree (bundles matching deep_gemm + cute + cutlass headers)
     try:
@@ -898,13 +921,13 @@ class Glm53MegaRuntime:
             self.sms = validate_route_coresidency_sms(raw_sms, route_nr=GLM53_ROUTE_NR, max_tokens=max_tokens)
             arch = _detect_sm10x_arch(self.device)
 
-            # 1. Build & load sm100_glm53_nvfp4_mega cubin
+            # 1. Build & load sm100_glm53_nvfp4_mega cubin (SM-count independent; gridDim.x derived at runtime)
             cfg_params = (
-                f"{hidden}, {inter}, {topk}, {block_m}, 128, 128, {max_tiles}, {stages}, {self.sms}, "
+                f"{hidden}, {inter}, {topk}, {block_m}, 128, 128, {max_tiles}, {stages}, "
                 f"{'true' if static_first_wave else 'false'}, {'true' if up_first else 'false'}"
             )
             impl_params = (
-                f"{hidden}, {inter}, {topk}, {block_m}, 128, 128, {max_tiles}, {stages}, {self.sms}, "
+                f"{hidden}, {inter}, {topk}, {block_m}, 128, 128, {max_tiles}, {stages}, "
                 f"{'true' if static_first_wave else 'false'}, {hbm_stages}, {'true' if up_first else 'false'}"
             )
             wrapper_src = MEGA_WRAPPER_SOURCE.format(cfg_params=cfg_params, impl_params=impl_params)
@@ -1104,6 +1127,13 @@ class Glm53MegaRuntime:
         )
         params = (ctypes.c_void_p * 1)(ctypes.addressof(rargs))
         smem = self.route_w_smem + ((T + 7) & ~7) * self.route_rowb
+        launch_stream = self._stream()
+        require_min_compute_sms(
+            self.route_nr + T,
+            device=self.device,
+            stream=launch_stream,
+            owner="Glm53RouteMega",
+        )
         attrs = []
         if pdl:
             a = self.cu.CUlaunchAttribute()
@@ -1114,7 +1144,7 @@ class Glm53MegaRuntime:
         cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = self.route_nr + T, 1, 1
         cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = self.route_threads, 1, 1
         cfg.sharedMemBytes = smem
-        cfg.hStream = self._stream()
+        cfg.hStream = launch_stream
         cfg.attrs = attrs
         cfg.numAttrs = len(attrs)
         with torch.cuda.device(self.device):
@@ -1186,6 +1216,13 @@ class Glm53MegaRuntime:
             ctypes.addressof(margs),
             *[m.getPtr() for m in maps],
         )
+        launch_stream = self._stream()
+        require_min_compute_sms(
+            2 * (lane + 1),
+            device=self.device,
+            stream=launch_stream,
+            owner="Glm53Nvfp4MegaMoE",
+        )
         attrs = []
         a_cl = self.cu.CUlaunchAttribute()
         a_cl.id = self.cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
@@ -1200,7 +1237,7 @@ class Glm53MegaRuntime:
         cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = self.sms, 1, 1
         cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = self.mega_threads, 1, 1
         cfg.sharedMemBytes = self.mega_smem
-        cfg.hStream = self._stream()
+        cfg.hStream = launch_stream
         cfg.attrs = attrs
         cfg.numAttrs = len(attrs)
         with torch.cuda.device(self.device):

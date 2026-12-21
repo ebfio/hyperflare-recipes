@@ -112,7 +112,7 @@ constexpr uint32_t kGemmDoneCtaWord = 160u; // CTA arrival counter for RCU layer
 constexpr uint32_t kTaskCountsWords = 192u;
 
 // Per-call launch arguments passed by value to sm100_glm53_nvfp4_mega_impl.
-// All pointers are device-accessible (MappedHost device view for error_flag).
+// All pointers are device-accessible (plain device uint32_t* fault bitmask for error_flag).
 struct MegaArgs {
     // Dynamic two-part task table written by glm53_route_mega.cu:
     //   tiles [0, num_tiles[0])                  -> Tier-1 HBM slots (tile_expert = live HBM slot)
@@ -161,7 +161,7 @@ struct MegaArgs {
     const nv_bfloat16* shared_out;
 
     // Safety & SM103 dynamic mover RCU integration:
-    //   error_flag:      uint32* (MappedHost or device; set via release.sys on timeout/fault, or null)
+    //   error_flag:      uint32* (plain device fault bitmask; set via release.sys on timeout/fault before fail-closed trap when kMegaTrapOnTimeout is set, or null)
     //   layer_epoch:     uint32* (SM103 dynamic mover RCU epoch; incremented by last CTA exiting GEMM, or null)
     //   wait_timeout_ns: bounded internal wait timeout in nanoseconds (0 => default 10s)
     uint32_t* error_flag;
@@ -340,7 +340,6 @@ template <
     uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
     uint32_t kNumMaxTiles,
     uint32_t kNumPipelineStages,
-    uint32_t kNumSMs,
     bool kStaticFirstWave,
     bool kUpFirst = true,
     uint32_t SF_BLOCK_M = 128, uint32_t SF_BLOCK_N = 128,
@@ -424,7 +423,6 @@ template <
     uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
     uint32_t kNumMaxTiles,
     uint32_t kNumPipelineStages,
-    uint32_t kNumSMs,
     bool kStaticFirstWave,
     uint32_t kNumHbmStages,
     bool kUpFirst = true,
@@ -458,7 +456,7 @@ sm100_glm53_nvfp4_mega_impl(
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000))
     using Config = Glm53MegaConfig<
         kHidden, kIntermediateHidden, kNumTopk, BLOCK_M, BLOCK_N, BLOCK_K,
-        kNumMaxTiles, kNumPipelineStages, kNumSMs, kStaticFirstWave, kUpFirst>;
+        kNumMaxTiles, kNumPipelineStages, kStaticFirstWave, kUpFirst>;
     using Allocator = cute::TMEM::Allocator2Sm;
     using SharedStorage = typename Config::SharedStorage;
     using routed_dtype_t = cutlass::float_e2m1_t;
@@ -469,7 +467,6 @@ sm100_glm53_nvfp4_mega_impl(
     DG_STATIC_ASSERT(BLOCK_N == 128 and SF_BLOCK_M == 128 and SF_BLOCK_N == 128, "Invalid block N");
     DG_STATIC_ASSERT(BLOCK_K == 128 and Config::kNumRoutedTilesPerStage == 2, "256-input stage = 128B/row weight load");
     DG_STATIC_ASSERT(kHidden % 256 == 0 and kIntermediateHidden % 256 == 0, "Invalid hidden sizes");
-    DG_STATIC_ASSERT(kNumSMs % 2 == 0, "Number of SMs must be even for 2-CTA clusters");
     DG_STATIC_ASSERT(Config::kNumL1BlockNs <= 64 and Config::kNumL2BlockNs <= 64, "Tile completion words are 64-bit");
     DG_STATIC_ASSERT(L1_SHAPE_K % Config::ROUTED_STAGE_K == 0 and L2_SHAPE_K % Config::ROUTED_STAGE_K == 0, "K shape");
     DG_STATIC_ASSERT(kNumPipelineStages >= 2 and kNumPipelineStages <= 32, "Invalid pipeline stages");
@@ -498,6 +495,8 @@ sm100_glm53_nvfp4_mega_impl(
 
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
     const uint32_t sm_idx = blockIdx.x;
+    const uint32_t num_sms = gridDim.x;
+    const uint32_t num_clusters = num_sms / 2u;
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
     const uint32_t lane_idx = ptx::get_lane_idx();
 
@@ -559,9 +558,10 @@ sm100_glm53_nvfp4_mega_impl(
     // Grace lane clusters use deeper pipeline (kNumPipelineStages=9) to hide NVLink-C2C latency;
     // HBM clusters use kNumHbmStages=6 so tile handoffs release sooner.
     const uint32_t num_stages = [&]() {
-        constexpr uint32_t kNumClusters = kNumSMs / 2;
-        const uint32_t lane = args.num_tiles[1] > 0 ? cute::min(args.lane_clusters, kNumClusters - 1u) : 0u;
-        return sm_idx / 2 + lane >= kNumClusters ? kNumPipelineStages : kNumHbmStages;
+        const uint32_t lane = (args.num_tiles[1] > 0 and num_clusters > 1u)
+            ? cute::min(args.lane_clusters, num_clusters - 1u)
+            : 0u;
+        return (sm_idx / 2u) + lane >= num_clusters ? kNumPipelineStages : kNumHbmStages;
     }();
 
     uint32_t stage_idx = 0, phase = 0;
@@ -804,15 +804,16 @@ sm100_glm53_nvfp4_mega_impl(
         if (is_leader_cta) {
             const uint32_t num_hbm_tiles = cute::min(static_cast<uint32_t>(args.num_tiles[0]), kNumMaxTiles);
             const uint32_t num_host_tiles = cute::min(static_cast<uint32_t>(args.num_tiles[1]), kNumMaxTiles - num_hbm_tiles);
-            constexpr uint32_t kNumClusters = kNumSMs / 2;
-            const uint32_t lane = num_host_tiles > 0 ? cute::min(args.lane_clusters, kNumClusters - 1u) : 0u;
-            if (num_host_tiles > 0 and lane == 0) {
+            const uint32_t lane = (num_host_tiles > 0 and num_clusters > 1u)
+                ? cute::min(args.lane_clusters, num_clusters - 1u)
+                : 0u;
+            if ((num_sms & 1u) != 0u or num_clusters == 0u or (num_host_tiles > 0 and lane == 0u)) {
                 if (lane_idx == 0)
                     record_error_sys(args, kErrBadLaneConfig);
                 asm volatile("trap;");
             }
-            const uint32_t num_hbm_clusters = kNumClusters - lane;
-            const uint32_t cluster_idx = sm_idx / 2;
+            const uint32_t num_hbm_clusters = num_clusters - lane;
+            const uint32_t cluster_idx = sm_idx / 2u;
             const bool is_lane = cluster_idx >= num_hbm_clusters;
 
             // Phases: 0 host GEMM1, 1 host GEMM2, 2 HBM GEMM1, 3 HBM GEMM2
@@ -1108,7 +1109,7 @@ sm100_glm53_nvfp4_mega_impl(
                              : "=r"(done_ctas)
                              : "l"(args.task_counts + kGemmDoneCtaWord)
                              : "memory");
-                if (done_ctas == kNumSMs - 1u) {
+                if (done_ctas == num_sms - 1u) {
                     asm volatile("fence.acq_rel.gpu;" ::: "memory");
                     uint32_t old_ep = 0u;
                     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"

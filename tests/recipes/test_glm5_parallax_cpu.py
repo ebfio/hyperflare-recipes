@@ -155,8 +155,21 @@ def test_glm5_parameters_default_tp1_parallax_and_validation():
     with pytest.raises(UsageError, match="--mega-lane-clusters"):
         bad_lanes.validate(ctx)
 
-    # adjust_weights_bytes preserves checkpoint device_bytes at baseline and applies exact deltas.
+    # Pin absolute _estimate_hbm_bytes totals alongside adjust_weights_bytes so constant drift cannot self-cancel.
     base_bytes = GLM5_RECIPE.checkpoints[0].device_bytes
+    assert base_bytes == 256_151_771_392
+    assert (
+        params._estimate_hbm_bytes(
+            placement, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
+        )
+        == 256_151_771_392
+    )
+    assert (
+        params._estimate_hbm_bytes(
+            placement, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=False
+        )
+        == 256_371_972_352
+    )
     assert params.adjust_weights_bytes(base_bytes, ctx) == base_bytes
     no_mega = Glm5Parameters(speculation=params.speculation, mega_moe=False)
     assert no_mega.adjust_weights_bytes(base_bytes, ctx) == base_bytes + ((256 - 46) << 20)
@@ -174,6 +187,16 @@ def test_glm5_parameters_default_tp1_parallax_and_validation():
     )
     assert "TP1 Parallax (130 HBM / 126 Grace)" in dflash_status_params.status_parts(
         _replace(status_ctx, root=dflash_status_params)
+    )
+    assert (
+        dflash_status_params._estimate_hbm_bytes(
+            dflash_status_params._resolved_placement(),
+            online_mxfp8=False,
+            is_dflash2=True,
+            is_legacy_mtp=False,
+            mega_moe=True,
+        )
+        == 251_625_577_344
     )
 
     # On a 256 GiB GB300 (249.9 GiB free), --no-mega-moe at default 134/122 caps legacy MTP at C=15.
@@ -945,7 +968,7 @@ def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypa
     with pytest.raises(ValueError, match="explicit build_dir"):
         create_kuiper_mega_runtime(torch.device("cpu"), build_dir=None)
 
-    # discover_deepgemm_includes must never probe HOME fallback paths; explicit env vars come first.
+    # discover_deepgemm_includes must never probe HOME fallback paths or custom env vars; it discovers installed packages.
     fake_home = tmp_path / "fake_home"
     explicit_dg = fake_home / "src" / "DeepGEMM" / "deep_gemm" / "include"
     explicit_cl = fake_home / "src" / "DeepGEMM" / "third-party" / "cutlass" / "include"
@@ -954,16 +977,18 @@ def test_kuiper_megamoe_padding_and_toolchain_contracts(tmp_path: Path, monkeypa
     (explicit_cl / "cute").mkdir(parents=True)
     (explicit_cl / "cute" / "tensor.hpp").write_text("")
     monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.delenv("DEEP_GEMM_INCLUDE", raising=False)
-    monkeypatch.delenv("CUTLASS_INCLUDE", raising=False)
+    monkeypatch.setenv("DEEP_GEMM_INCLUDE", str(explicit_dg))
+    monkeypatch.setenv("CUTLASS_INCLUDE", str(explicit_cl))
     discovered = mega_mod.discover_deepgemm_includes()
     fake_home_resolved = str(fake_home.resolve())
     assert all(not p.startswith(fake_home_resolved) for p in discovered)
 
-    monkeypatch.setenv("DEEP_GEMM_INCLUDE", str(explicit_dg))
-    monkeypatch.setenv("CUTLASS_INCLUDE", str(explicit_cl))
-    discovered_explicit = mega_mod.discover_deepgemm_includes()
-    assert discovered_explicit[:2] == [str(explicit_dg.resolve()), str(explicit_cl.resolve())]
+    pkg_dg = tmp_path / "site_pkg" / "deep_gemm"
+    (pkg_dg / "include").mkdir(parents=True)
+    (pkg_dg / "__init__.py").write_text("")
+    monkeypatch.setitem(sys.modules, "deep_gemm", SimpleNamespace(__file__=str(pkg_dg / "__init__.py")))
+    discovered_pkg = mega_mod.discover_deepgemm_includes()
+    assert str((pkg_dg / "include").resolve()) in discovered_pkg
 
 
 def test_moe_sm103_persistent_false_skips_persistent_allocators(monkeypatch):
@@ -2541,7 +2566,7 @@ def test_glm5_speculative_round_bad_draft_masks_inactive_rows():
 
 
 def test_kuiper_megamoe_coresidency_lane_and_abi_contracts():
-    """Verify SM co-residency, lane_clusters pre-route validation, fail-closed timeout default, and 184B/224B ABIs."""
+    """Verify SM co-residency, lane_clusters pre-route validation, fail-closed timeout default, and 184B/216B/80B ABIs."""
     # SM co-residency guard: requires even_sms >= route_nr + max_tokens (48 + 64 = 112 by default).
     assert mega_mod.GLM53_ROUTE_NR == 48
     assert mega_mod.validate_route_coresidency_sms(152, max_tokens=64) == 152
@@ -2936,6 +2961,11 @@ def test_fp8_indexer_out_validation_overlap_shape_dtype_device_stride():
         rope_index_queries(q, positions, inv_freq, out=torch.empty((4, 32, 128), dtype=torch.bfloat16, device="meta"))
     with pytest.raises(ValueError, match="stride\\(-1\\) == 1"):
         rope_index_queries(q, positions, inv_freq, out=torch.empty((4, 32, 128, 2), dtype=torch.bfloat16).select(-1, 0))
+    # Transposed non-unit-stride input queries must also fail closed before kernel launch.
+    q_transposed = torch.randn((4, 128, 32), dtype=torch.bfloat16).transpose(1, 2)
+    assert q_transposed.shape == (4, 32, 128) and q_transposed.stride(-1) != 1
+    with pytest.raises(ValueError, match="stride\\(-1\\) == 1"):
+        rope_index_queries(q_transposed, positions, inv_freq)
 
     k_buf = torch.randn((8, 128), dtype=torch.bfloat16)
     raw_k = k_buf[:4]
@@ -2966,6 +2996,11 @@ def test_fp8_indexer_out_validation_overlap_shape_dtype_device_stride():
             raw_k, w, b, 1e-6, positions, inv_freq, slots, cache,
             out=torch.empty((4, 128, 2), dtype=torch.bfloat16).select(-1, 0),
         )
+    # Transposed non-unit-stride raw_keys must also fail closed before kernel launch.
+    k_transposed = torch.randn((128, 4), dtype=torch.bfloat16).transpose(0, 1)
+    assert k_transposed.shape == (4, 128) and k_transposed.stride(-1) != 1
+    with pytest.raises(ValueError, match="stride\\(-1\\) == 1"):
+        norm_rope_and_write_fp8_index_keys(k_transposed, w, b, 1e-6, positions, inv_freq, slots, cache)
 
 
 def test_kuiper_megamoe_error_flag_zero_ranges_route_flags_and_cubin_tmp(tmp_path: Path, monkeypatch):
@@ -3242,3 +3277,340 @@ def test_glm5_weight_loader_skips_t2_map_persistence(monkeypatch):
     assert t3_map is persisted[1]
     assert t1_map.tolist() == [0, -1, 1, -1]
     assert t3_map.tolist() == [-1, 0, -1, 1]
+    # Dead helper removed from glm5 weights loader, and pre-attn prefetch sample cap tightened to 512.
+    assert not hasattr(glm5_weights, "quantize_mtp_layer_experts_2d_cpu")
+    assert three_tier_moe.PARALLAX_PREFILL_PRE_ATTN_SAMPLE_TOKENS == 512
+
+
+def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path, monkeypatch):
+    """Verify launch_route/launch_mega record true min_compute_sms floors and do not bake SM count into cubin."""
+    from contextlib import nullcontext
+
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+
+    class _FakeAttrVal:
+        def __init__(self):
+            self.programmaticStreamSerializationAllowed = 0
+            self.clusterDim = SimpleNamespace(x=1, y=1, z=1)
+
+    class _FakeLaunchAttr:
+        def __init__(self):
+            self.id = 0
+            self.value = _FakeAttrVal()
+
+    class _FakeLaunchConfig:
+        gridDimX = gridDimY = gridDimZ = 1
+        blockDimX = blockDimY = blockDimZ = 1
+        sharedMemBytes = 0
+        hStream = 0
+        attrs = None
+        numAttrs = 0
+
+    launches: list[tuple[bytes, int]] = []
+
+    class _FakeCu:
+        CUresult = SimpleNamespace(CUDA_SUCCESS=0)
+        CUfunction_attribute = SimpleNamespace(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES=1)
+        CUtensorMapDataType = SimpleNamespace(CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B=1, CU_TENSOR_MAP_DATA_TYPE_UINT32=2)
+        CUlaunchAttributeID = SimpleNamespace(
+            CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION=1,
+            CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION=2,
+        )
+        CUlaunchAttribute = _FakeLaunchAttr
+        CUlaunchConfig = _FakeLaunchConfig
+
+        @staticmethod
+        def CUstream(s):
+            return int(s)
+
+        @staticmethod
+        def cuModuleLoadData(_data):
+            return (0, "mod")
+
+        @staticmethod
+        def cuModuleGetFunctionCount(_mod):
+            return (0, 2)
+
+        @staticmethod
+        def cuModuleEnumerateFunctions(_n, _mod):
+            return (0, [b"glm53_mega_info", b"sm100_glm53_nvfp4_mega_impl"])
+
+        @staticmethod
+        def cuFuncGetName(fn):
+            return (0, fn)
+
+        @staticmethod
+        def cuModuleGetFunction(_mod, name):
+            return (0, name)
+
+        @staticmethod
+        def cuFuncSetAttribute(*_a):
+            return 0
+
+        @staticmethod
+        def cuLaunchKernel(fn, *_a):
+            params_addr = _a[-2]
+            arg0_ptr = ctypes.c_void_p.from_address(params_addr).value
+            buf_ptr = ctypes.c_void_p.from_address(arg0_ptr).value
+            out = (ctypes.c_int32 * 8).from_address(buf_ptr)
+            if fn == b"glm53_mega_info":
+                vals = [4096, 384, 512, ctypes.sizeof(mega_mod.MegaArgs), 128, 0, 0, 0]
+            else:
+                vals = [
+                    ctypes.sizeof(mega_mod.RouteArgs),
+                    ctypes.sizeof(mega_mod.MegaOut),
+                    1024,
+                    48,
+                    256,
+                    65536,
+                    2048,
+                    4,
+                ]
+            for i, v in enumerate(vals):
+                out[i] = v
+            return 0
+
+        @staticmethod
+        def cuLaunchKernelEx(cfg, fn, *_a):
+            launches.append((fn, int(cfg.gridDimX)))
+            return 0
+
+    dummy_cubin = tmp_path / "dummy.cubin"
+    dummy_cubin.write_bytes(b"ELF")
+    mega_build_hashes: list[list[bytes]] = []
+
+    def _spy_build_cubin(**kw):
+        if kw["tag"] == "glm53_mega":
+            mega_build_hashes.append(list(kw["hash_inputs"]))
+        return dummy_cubin
+
+    monkeypatch.setattr(mega_mod, "_load_cu_driver", lambda: _FakeCu)
+    monkeypatch.setattr(mega_mod, "_detect_sm10x_arch", lambda _d: "sm_103a")
+    monkeypatch.setattr(mega_mod, "_build_cubin", _spy_build_cubin)
+    monkeypatch.setattr(mega_mod, "_encode_tensor_map", lambda *_a, **_kw: SimpleNamespace(getPtr=lambda: 0))
+    monkeypatch.setattr(mega_mod.torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(mega_mod.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        mega_mod.torch.cuda,
+        "get_device_properties",
+        lambda _d: SimpleNamespace(multi_processor_count=152, major=10, minor=3),
+    )
+    monkeypatch.setattr(
+        mega_mod.torch.cuda,
+        "current_stream",
+        lambda _d=None: SimpleNamespace(cuda_stream=0, synchronize=lambda: None),
+    )
+
+    rt_152 = mega_mod.Glm53MegaRuntime(
+        torch.device("cpu"),
+        hidden=256,
+        inter=128,
+        max_tiles=4,
+        max_tokens=64,
+        compute_sms=152,
+        build_dir=tmp_path / "build_152",
+    )
+    rt_112 = mega_mod.Glm53MegaRuntime(
+        torch.device("cpu"),
+        hidden=256,
+        inter=128,
+        max_tiles=4,
+        max_tokens=64,
+        compute_sms=112,
+        build_dir=tmp_path / "build_112",
+    )
+    # 1. Cubin wrapper & hash inputs are SM-count independent (no export-device kNumSMs baked in).
+    assert rt_152.sms == 152
+    assert rt_112.sms == 112
+    assert len(mega_build_hashes) == 2
+    assert mega_build_hashes[0] == mega_build_hashes[1]
+
+    # 2. launch_route records exact true SM floor 48 + T (up to 112 for T=64), never full SKU 152.
+    router_w = torch.zeros((mega_mod.GLM53_EXPERTS, 256), dtype=torch.bfloat16)
+    a1 = torch.ones((1,), dtype=torch.float32)
+    for tokens in (1, 16, 64):
+        x = torch.zeros((tokens, 256), dtype=torch.bfloat16)
+        with track_capture_min_compute_sms() as sm_tr:
+            rt_152.launch_route(
+                x=x,
+                router_w=router_w,
+                correction_bias=None,
+                a1_gscale=a1,
+                layer=0,
+                route_scale=2.5,
+                flags=mega_mod.ROUTE_F_MEGA,
+            )
+        assert sm_tr["min_compute_sms"] == 48 + tokens
+
+    # 3. launch_mega records true minimum SM floor 2 * (lane_clusters + 1), never pinning export SM count 152.
+    fake_scale = torch.ones((4,), dtype=torch.float32)
+    fake_map = SimpleNamespace(getPtr=lambda: 0)
+    fake_weights = SimpleNamespace(
+        output1_scale=fake_scale,
+        output1_gate_scale=fake_scale,
+        output2_scale=fake_scale,
+        output1_scale_host=fake_scale,
+        output1_gate_scale_host=fake_scale,
+        output2_scale_host=fake_scale,
+        map_w13=fake_map,
+        map_s13=fake_map,
+        map_w2=fake_map,
+        map_s2=fake_map,
+        map_w13_host=fake_map,
+        map_s13_host=fake_map,
+        map_w2_host=fake_map,
+        map_s2_host=fake_map,
+    )
+    y = torch.zeros((16, 256), dtype=torch.bfloat16)
+    for lane in (1, 4, 6):
+        with track_capture_min_compute_sms() as sm_tr:
+            rt_152.launch_mega(fake_weights, y, tokens=16, lane=lane)  # type: ignore[arg-type]
+        assert sm_tr["min_compute_sms"] == 2 * (lane + 1)
+
+    # 4. Combined route(T=64) + mega(lane=4) capture records 112 (route floor), not export SKU 152.
+    with track_capture_min_compute_sms() as sm_tr:
+        rt_152.launch_route(
+            x=torch.zeros((64, 256), dtype=torch.bfloat16),
+            router_w=router_w,
+            correction_bias=None,
+            a1_gscale=a1,
+            layer=0,
+            route_scale=2.5,
+            flags=mega_mod.ROUTE_F_MEGA,
+        )
+        rt_152.launch_mega(fake_weights, torch.zeros((64, 256), dtype=torch.bfloat16), tokens=64, lane=4)  # type: ignore[arg-type]
+    assert sm_tr["min_compute_sms"] == 112
+
+    # 5. Verify exact owner names and fail-closed rejection when active SM partition is below floor.
+    seen_owners: list[tuple[int, str]] = []
+    orig_require = mega_mod.require_min_compute_sms
+
+    def _spy_require(required_sms: int, **kw):
+        seen_owners.append((int(required_sms), str(kw.get("owner", ""))))
+        return orig_require(required_sms, **kw)
+
+    monkeypatch.setattr(mega_mod, "require_min_compute_sms", _spy_require)
+    rt_152.launch_route(
+        x=torch.zeros((16, 256), dtype=torch.bfloat16),
+        router_w=router_w,
+        correction_bias=None,
+        a1_gscale=a1,
+        layer=0,
+        route_scale=2.5,
+        flags=mega_mod.ROUTE_F_MEGA,
+    )
+    rt_152.launch_mega(fake_weights, y, tokens=16, lane=4)  # type: ignore[arg-type]
+    assert seen_owners == [(64, "Glm53RouteMega"), (10, "Glm53Nvfp4MegaMoE")]
+
+    with pytest.raises(ValueError, match="Glm53RouteMega requires 112 co-resident SMs"):
+        orig_require(112, available_sms=100, owner="Glm53RouteMega")
+
+
+def test_glm5_attention_cache_only_full_indexer_skips_query_and_selector_stack(monkeypatch):
+    """Verify cache_only=True with is_full_indexer=True omits q_a_proj, wq_b, weights_proj, and selectors."""
+    from hyperflare_recipes.components import linear as linear_mod
+    from hyperflare_recipes.recipes.glm5 import attention as glm5_attention
+
+    prepared_names: list[str] = []
+
+    def _fake_prepare_projection(src, weight, out, *, session, name, workspace, activation_mode="auto"):
+        del src, out, session, workspace, activation_mode
+        prepared_names.append(name)
+
+        class _Bound:
+            def functional(self, *, session):
+                del session
+                return lambda x: torch.nn.functional.linear(x, weight)
+
+        return _Bound()
+
+    monkeypatch.setattr(glm5_attention, "prepare_projection", _fake_prepare_projection)
+    monkeypatch.setattr(linear_mod, "prepare_projection", _fake_prepare_projection)
+
+    finalizers: list[object] = []
+    monkeypatch.setattr(glm5_attention, "register_finalizer", lambda _s, fn: finalizers.append(fn))
+    from hyperflare_recipes.components import fp8_indexer as fp8_idx_mod
+
+    monkeypatch.setattr(fp8_idx_mod, "register_finalizer", lambda _s, fn: finalizers.append(fn))
+
+    rows, hidden = 4, 6144
+    cfg = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+        }
+    )
+    latent_cache = torch.zeros((2, 64, 656), dtype=torch.uint8)
+    index_cache = torch.zeros((2, 64 * 132), dtype=torch.uint8)
+    pool = SimpleNamespace(
+        latent_cache=lambda _layer: latent_cache,
+        index_cache=lambda _layer: index_cache,
+    )
+    # Intentionally omit q_a_proj, q_b_proj, o_proj, indexer.wq_b, and indexer.weights_proj to prove they are untouched.
+    weights = {
+        "kv_a_layernorm.weight": torch.ones((512,), dtype=torch.bfloat16),
+        "kv_a_proj_with_mqa": torch.randn((576, hidden), dtype=torch.bfloat16) * 0.05,
+        "indexer.wk": torch.randn((128, hidden), dtype=torch.bfloat16) * 0.05,
+        "indexer.k_norm.weight": torch.ones((128,), dtype=torch.bfloat16),
+        "indexer.k_norm.bias": torch.zeros((128,), dtype=torch.bfloat16),
+    }
+    source = torch.randn((rows, hidden), dtype=torch.bfloat16)
+    page_table = torch.zeros((rows, 2), dtype=torch.int32)
+    inv_freq = compute_glm_dsa_inv_freq(device="cpu")
+
+    attn = glm5_attention.PreparedGlm5Attention(
+        layer_idx=78,
+        weights=weights,
+        source=source,
+        pool=pool,  # type: ignore[arg-type]
+        page_table=page_table,
+        inv_freq=inv_freq,
+        config=cfg,
+        mode="decode",
+        is_full_indexer=True,
+        cache_only=True,
+        session=SimpleNamespace(),
+        name="mtp.attn",
+        workspace=None,
+    )
+
+    assert prepared_names == ["mtp.attn.kv_a_proj", "mtp.attn.indexer.wk"]
+    assert attn.q_a_buf is None
+    assert attn.q_a_proj is None
+    assert attn.indexer is not None
+    assert attn.indexer.keys_only is True
+    assert attn.indexer.wk is not None
+    assert attn.indexer.wq_b is None
+    assert attn.indexer.weights_proj is None
+    assert attn.indexer.selectors == []
+
+    # Full selection / full attention must fail closed on cache_only / keys_only instances.
+    positions = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    slots = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    visible = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="keys_only=True"):
+        attn.indexer(source, torch.zeros((rows, 32), dtype=torch.bfloat16), positions, slots, page_table, visible)
+    with pytest.raises(RuntimeError, match="cache_only=True"):
+        attn(source, positions, slots, page_table, visible)
+
+    # write_cache_only writes both latent KV cache and FP8 index keys cleanly.
+    attn.write_cache_only(source, positions, slots, page_table, visible)
+    assert int(latent_cache[0, :4].abs().sum().item()) > 0
+    assert int(index_cache[0, : 4 * 128].abs().sum().item()) > 0
+
+    # PreparedGlmDsaFP8Indexer(keys_only=False) still validates required query/page/length inputs.
+    with pytest.raises(ValueError, match="requires query_latent, pages, and lengths"):
+        PreparedGlmDsaFP8Indexer(
+            weights,
+            source,
+            None,
+            index_cache,
+            None,
+            None,
+            inv_freq,
+            mode="decode",
+            keys_only=False,
+            session=SimpleNamespace(),
+            name="bad.idx",
+            workspace=None,
+        )

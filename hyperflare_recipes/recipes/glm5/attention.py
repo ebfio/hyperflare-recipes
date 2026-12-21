@@ -96,7 +96,7 @@ class PreparedGlm5Attention:
         self.topk = int(config.index_topk)
         self.inv_freq = inv_freq
 
-        self.q_a_norm_w = weights["q_a_layernorm.weight"]
+        self.q_a_norm_w = weights.get("q_a_layernorm.weight") if self.cache_only else weights["q_a_layernorm.weight"]
         self.kv_a_norm_w = weights["kv_a_layernorm.weight"]
         self.latent_cache = pool.latent_cache(layer_idx)
         self.index_cache = pool.index_cache(layer_idx) if self.is_full_indexer else None
@@ -114,7 +114,7 @@ class PreparedGlm5Attention:
 
         self.q_a_buf = None
         self.q_a_proj = None
-        if not self.cache_only or self.is_full_indexer:
+        if not self.cache_only:
             self.q_a_buf = declaration_tensor(examples, "glm5.attn.q_a", (rows, config.q_lora_rank), torch.bfloat16, device)
             self.q_a_proj = prepare_projection(
                 source,
@@ -130,19 +130,24 @@ class PreparedGlm5Attention:
         if self.is_full_indexer:
             if self.index_cache is None:
                 raise ValueError(f"layer {layer_idx}: full DSA indexer requires an allocated [pages, 64, 132] index cache")
-            lengths_ex = declaration_tensor(examples, "glm5.attn.idx_len", (rows,), torch.int32, device)
+            lengths_ex = (
+                None
+                if self.cache_only
+                else declaration_tensor(examples, "glm5.attn.idx_len", (rows,), torch.int32, device)
+            )
             self.indexer = PreparedGlmDsaFP8Indexer(
                 weights,
                 source,
                 self.q_a_buf,
                 self.index_cache,
-                page_table,
+                None if self.cache_only else page_table,
                 lengths_ex,
                 inv_freq,
                 mode="prefill" if mode == "prefill" else "decode",
                 eps=config.index_norm_eps,
                 topk=config.index_topk,
                 attention_scaling=config.attention_scaling,
+                keys_only=self.cache_only,
                 session=session,
                 name=f"{name}.indexer",
                 workspace=workspace,
@@ -282,6 +287,10 @@ class PreparedGlm5Attention:
         shared_selection: tuple[torch.Tensor, torch.Tensor] | None = None,
         prefill_end: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        if self.cache_only:
+            raise RuntimeError(
+                f"layer {self.layer_idx}: PreparedGlm5Attention(cache_only=True) only supports write_cache_only()"
+            )
         rows = hidden_states.shape[0]
         q_a = self.q_a_proj(hidden_states)
         q_resid = torch.empty_like(q_a)
