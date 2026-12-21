@@ -1012,10 +1012,30 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
         build_dir=tmp_path / "kuiper-megamoe",
     )
 
+    _e2m1_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device=device,
+    )
+
+    def _dequant_nvfp4_f32(
+        packed: torch.Tensor,
+        scales_e4m3: torch.Tensor,
+        gscale: float | torch.Tensor,
+    ) -> torch.Tensor:
+        rows, half_cols = packed.shape
+        cols = half_cols * 2
+        lo = packed & 0x0F
+        hi = (packed >> 4) & 0x0F
+        vals = torch.stack((_e2m1_lut[lo.long()], _e2m1_lut[hi.long()]), dim=-1).reshape(rows, cols // 16, 16)
+        gs = torch.as_tensor(gscale, dtype=torch.float32, device=packed.device).reshape(())
+        return (vals * (scales_e4m3.to(torch.float32)[:, :, None] * gs)).reshape(rows, cols)
+
     torch.manual_seed(5301)
     num_active = 8
     w13_list, s13_list, w2_list, s2_list, g13_list, g2_list = [], [], [], [], [], []
     up_ref_list, gate_ref_list, down_ref_list = [], [], []
+    up_f32_list, gate_f32_list, down_f32_list = [], [], []
     for _ in range(num_active):
         up_bf16 = torch.randn((inter, h), dtype=torch.bfloat16, device=device) * 0.03
         gate_bf16 = torch.randn((inter, h), dtype=torch.bfloat16, device=device) * 0.03
@@ -1035,6 +1055,12 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
         up_ref_list.append(w13_deq[:inter])
         gate_ref_list.append(w13_deq[inter:])
         down_ref_list.append(w2_deq)
+
+        w13_f32 = _dequant_nvfp4_f32(w13_i, s13_i, g13_i)
+        w2_f32 = _dequant_nvfp4_f32(w2_i, s2_i, g2_i)
+        up_f32_list.append(w13_f32[:inter])
+        gate_f32_list.append(w13_f32[inter:])
+        down_f32_list.append(w2_f32)
 
     w13_all = torch.stack(w13_list, dim=0).contiguous()
     s13_all = torch.stack(s13_list, dim=0).contiguous()
@@ -1121,9 +1147,74 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
             acc = acc + match_w * down
         return (acc + shared_in.float()).to(torch.bfloat16)
 
+    _e2m1_pos = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32, device=device)
+
+    def _quant_dequant_fp32_nvfp4(x_f32: torch.Tensor, gscale: torch.Tensor) -> torch.Tensor:
+        """Exact FP32 ModelOpt NVFP4 round-trip matching sm100_glm53_nvfp4_mega.cuh GEMM-1 epilogue."""
+        rows, cols = x_f32.shape
+        x_scaled = (x_f32 * gscale).reshape(rows, cols // 16, 16)
+        bmax = x_scaled.abs().amax(dim=-1, keepdim=True)
+        sb = (bmax * (1.0 / 6.0)).clamp(max=448.0).to(torch.float8_e4m3fn).to(torch.float32)
+        inv = torch.where(sb > 0.0, 1.0 / sb, torch.zeros_like(sb))
+        q_in = x_scaled * inv
+        mag = q_in.abs()
+        code = torch.zeros_like(mag, dtype=torch.long)
+        for thr, idx, strict in (
+            (0.25, 1, True),
+            (0.75, 2, False),
+            (1.25, 3, True),
+            (1.75, 4, False),
+            (2.50, 5, True),
+            (3.50, 6, False),
+            (5.00, 7, True),
+        ):
+            code = torch.where(mag > thr if strict else mag >= thr, torch.full_like(code, idx), code)
+        return (q_in.sign() * _e2m1_pos[code] * (sb / gscale)).reshape(rows, cols)
+
+    def _ref_moe_w4a4(x_in: torch.Tensor, shared_in: torch.Tensor, o2_mult: torch.Tensor) -> torch.Tensor:
+        from flashinfer import fp4_quantize
+
+        ids_cpu, w_cpu = mega_mod.reference_glm53_router_cpu(
+            x_in.cpu(), router_w.cpu(), bias.cpu(), route_scale=2.5, top_k=top_k
+        )
+        ids_d = ids_cpu.to(device)
+        w_d = w_cpu.to(device)
+        rows = x_in.shape[0]
+        x_q, x_sf = fp4_quantize(
+            x_in.contiguous(),
+            a1_gscale,
+            sf_vec_size=16,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=False,
+            nvfp4_4over6=None,
+        )
+        x_sf_2d = (
+            x_sf.view(torch.uint8)
+            .reshape(-1)[: rows * (h // 16)]
+            .view(torch.float8_e4m3fn)
+            .reshape(rows, h // 16)
+        )
+        x_f = _dequant_nvfp4_f32(x_q, x_sf_2d, a1_gscale.reciprocal())
+
+        acc = torch.zeros((rows, h), dtype=torch.float32, device=device)
+        for e_idx in range(num_active):
+            u = x_f @ up_f32_list[e_idx].T
+            g = x_f @ gate_f32_list[e_idx].T
+            act = torch.nn.functional.silu(g) * u
+            act_f = _quant_dequant_fp32_nvfp4(act, a2_all[e_idx])
+            down = ((act_f @ down_f32_list[e_idx].T) * float(o2_mult[e_idx].item())).to(torch.bfloat16).float()
+            match_w = torch.where(ids_d == e_idx, w_d, torch.zeros_like(w_d)).sum(dim=-1, keepdim=True)
+            acc = acc + match_w * down
+        return (acc + shared_in.float()).to(torch.bfloat16)
+
+    def _rel_err(actual: torch.Tensor, expected: torch.Tensor) -> float:
+        return float(((actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-6)).item())
+
     ones_mult = torch.ones((num_active,), dtype=torch.float32, device=device)
     ref4 = _ref_moe(x4, shared4, ones_mult)
     ref16 = _ref_moe(x16, shared16, ones_mult)
+    ref4_w4a4 = _ref_moe_w4a4(x4, shared4, ones_mult)
+    ref16_w4a4 = _ref_moe_w4a4(x16, shared16, ones_mult)
 
     # 1. Direct launch_route + launch_mega across both HBM and Grace tiles.
     y_direct = torch.empty_like(x4)
@@ -1156,8 +1247,10 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
     assert int(error_flag.item()) == 0
     assert rt.num_tiles.tolist() == [4, 4]
     assert int(layer_epoch.item()) == 2
-    rel_direct = float(((y_direct.float() - ref4.float()).norm() / ref4.float().norm().clamp_min(1e-6)).item())
-    assert rel_direct < 0.08
+    # Exact W4A4 hardware contract parity (< 1%); keep W4A32 as a coarse end-to-end bound
+    # above the irreducible Gaussian W4A4 SwiGLU floor (sqrt(0.132^2 + 0.089^2) ~= 0.159).
+    assert _rel_err(y_direct, ref4_w4a4) < 0.01
+    assert _rel_err(y_direct, ref4) < 0.20
 
     # 2. Repeated back-to-back launches via flare::glm53_nvfp4_megamoe without intervening host syncs
     #    (exercises OFF_DONE_CTAS reset and PDL serialization across alternating batch sizes).
@@ -1205,8 +1298,8 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
     assert int(layer_epoch.item()) == 2 + 2 * 16
     assert y_loop_4 is not None and y_loop_16 is not None
     torch.testing.assert_close(y_loop_4, y_direct, rtol=0, atol=0)
-    rel16 = float(((y_loop_16.float() - ref16.float()).norm() / ref16.float().norm().clamp_min(1e-6)).item())
-    assert rel16 < 0.08
+    assert _rel_err(y_loop_16, ref16_w4a4) < 0.01
+    assert _rel_err(y_loop_16, ref16) < 0.20
 
     # 3. Simulated persistent mover slot + scale swap in place on an already-warm HBM slot (slot 0)
     #    plus promotion into spare slot 4, verifying L2-coherent scale reads without descriptor rebuild.
@@ -1237,14 +1330,16 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
     assert int(error_flag.item()) == 0
     assert rt.num_tiles.tolist() == [5, 3]
     assert int(layer_epoch.item()) % 2 == 0
-    rel_swapped = float(((y_swapped.float() - ref4.float()).norm() / ref4.float().norm().clamp_min(1e-6)).item())
-    assert rel_swapped < 0.08
+    torch.testing.assert_close(y_swapped, y_direct, rtol=0, atol=0)
+    assert _rel_err(y_swapped, ref4_w4a4) < 0.01
+    assert _rel_err(y_swapped, ref4) < 0.20
 
     # Mutate warm HBM slot 0's output2_scale in place by 3x and verify L2-coherent updated output.
     hbm_trtllm.output2_scale[0].mul_(3.0)
     scaled_mult = ones_mult.clone()
     scaled_mult[5] = 3.0
     ref4_scaled = _ref_moe(x4, shared4, scaled_mult)
+    ref4_scaled_w4a4 = _ref_moe_w4a4(x4, shared4, scaled_mult)
     y_rescaled = mega_moe.forward(
         x4,
         router_w,
@@ -1259,11 +1354,9 @@ def test_glm53_route_and_mega_moe_end_to_end_and_mover_swap_cuda(tmp_path: Path)
     torch.cuda.synchronize(device)
     assert int(error_flag.item()) == 0
     assert int(layer_epoch.item()) % 2 == 0
-    rel_rescaled = float(
-        ((y_rescaled.float() - ref4_scaled.float()).norm() / ref4_scaled.float().norm().clamp_min(1e-6)).item()
-    )
-    assert rel_rescaled < 0.08
-    rel_shift = float(((y_rescaled.float() - y_swapped.float()).norm() / y_swapped.float().norm().clamp_min(1e-6)).item())
+    assert _rel_err(y_rescaled, ref4_scaled_w4a4) < 0.01
+    assert _rel_err(y_rescaled, ref4_scaled) < 0.20
+    rel_shift = _rel_err(y_rescaled, y_swapped)
     assert rel_shift > 0.15
 
 
