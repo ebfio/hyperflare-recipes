@@ -346,6 +346,8 @@ def prepare_rank(
 
     if placement.max_tier2_experts > 0:
         raise ValueError("GLM-5 SM103 Parallax requires 0 Tier-2 experts")
+    if any(len(layer.tier1_hbm) == 0 for layer in placement.layers.values()):
+        raise ValueError("GLM-5 SM103 Parallax requires at least 1 Tier-1 HBM expert per MoE layer")
 
     dm_cfg = placement.dynamic_mover
     max_score_multiplier = dm_cfg.resolved_max_score_multiplier(is_tp1_parallax=True)

@@ -347,32 +347,40 @@ class Glm5Parameters(RecipeParameters):
             base_hbm += _DFLASH2_MXFP8_HBM_BYTES if online_mxfp8 else _DFLASH2_BF16_HBM_BYTES
         elif is_legacy_mtp:
             base_hbm += _RANK0_MTP_BASE_HBM_BYTES
+        has_tier3 = placement.max_tier3_experts > 0
+        has_dynamic = placement.dynamic_mover.enabled and any(
+            idx != _MTP_LAYER and bool(layer.tier1_hbm) and bool(layer.tier3_grace)
+            for idx, layer in placement.layers.items()
+        )
         spare_experts = (
             len(placement.layers) * placement.dynamic_mover.spare_slots
-            if placement.dynamic_mover.enabled
+            if has_dynamic
             else 0
         )
         tier1_hbm = (placement.total_tier1_experts + spare_experts) * _EXPERT_NVFP4_BYTES
-        stager_rows = parallax_prefill_stager_rows(
-            placement.max_tier3_experts,
-            placement.max_host_experts,
-            spare_slots=placement.dynamic_mover.spare_slots if placement.dynamic_mover.enabled else 0,
-        )
-        decode_moe_scratch = (
-            (_MEGA_MOE_SCRATCH_BYTES if mega_moe else _FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES)
-            if placement.dynamic_mover.enabled
-            else 0
-        )
-        # 1-buffer selective TMA stager + 128 MiB shared FlashInfer body_arena + decode MoE scratch.
-        stager_hbm = (
-            parallax_prefill_stager_bytes(
+        if has_dynamic:
+            stager_rows = parallax_prefill_stager_rows(
+                placement.max_tier3_experts,
+                placement.max_host_experts,
+                spare_slots=placement.dynamic_mover.spare_slots,
+            )
+            stager_bytes = parallax_prefill_stager_bytes(
                 stager_rows,
                 hidden_size=_HIDDEN_SIZE,
                 intermediate_size=_MOE_INTERMEDIATE_SIZE,
             )
-            + PARALLAX_BODY_ARENA_BYTES
-            + decode_moe_scratch
+        else:
+            stager_bytes = 0
+        body_arena_bytes = PARALLAX_BODY_ARENA_BYTES if has_tier3 else 0
+        decode_moe_scratch = (
+            (_MEGA_MOE_SCRATCH_BYTES if (has_dynamic and mega_moe) else _FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES)
+            if has_tier3
+            else 0
         )
+        # Match bootstrap.py / decoder.py runtime arenas: 1-buffer selective TMA stager only when
+        # dynamic target layers exist, 128 MiB shared FlashInfer body_arena only when Tier-3 Grace
+        # experts exist, and MegaMoE (46 MiB) vs fallback TRT-LLM runner scratch (256 MiB).
+        stager_hbm = stager_bytes + body_arena_bytes + decode_moe_scratch
         return base_hbm + tier1_hbm + stager_hbm
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:

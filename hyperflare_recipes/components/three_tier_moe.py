@@ -171,6 +171,7 @@ def kuiper_mega_zero_ranges(runtime) -> tuple[tuple[int, int], ...]:
         "scales",
         "slot_gammas",
         "row_pick",
+        "src2dst",
         "tile_expert",
         "tile_end",
         "num_tiles",
@@ -2150,7 +2151,8 @@ class PreparedThreeTierMoE:
         self.tier1_slices: tuple[tuple[int, int], ...] = ()
         self.tier1_by_size: dict[int, object] = {}
         self.use_trtllm_tier_runners = bool(
-            self.trtllm_hbm_runner is not None
+            weights.tier1_hbm is not None
+            and self.trtllm_hbm_runner is not None
             and (self.use_parallax_prefill or self.grace_preformatted_trtllm)
         )
         if weights.tier1_hbm is not None and not self.use_trtllm_tier_runners:
@@ -2175,6 +2177,12 @@ class PreparedThreeTierMoE:
         self.tier3_slices: tuple[tuple[int, int], ...] = ()
         self.tier3_by_size: dict[int, object] = {}
         if weights.tier3_grace is not None and not self.use_trtllm_tier_runners:
+            if weights.tier3_grace.cute is None:
+                raise ValueError(
+                    f"layer {self.layer_idx}: Tier-3 Grace experts without TRT-LLM tier runners require "
+                    "tier3_grace.cute weights (preformatted TRT-LLM Tier-3 requires non-empty tier1_hbm "
+                    "and trtllm_hbm_runner)"
+                )
             t3_out = declaration_tensor(examples, "glm5.moe.t3_out", (tokens, hidden), torch.bfloat16, device)
             self.tier3_slices = ((0, tokens),)
             if isinstance(weights.tier3_grace.cute, Sm103Experts):

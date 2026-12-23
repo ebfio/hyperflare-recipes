@@ -391,7 +391,7 @@ def test_dflash2_prepared_draft_preserves_non_gqa_kimi31_attention_factory(monke
         post_attention_norm=torch.ones(hidden, dtype=torch.bfloat16),
         attention_conv=object(),
         mlp_conv=object(),
-        mlp=object(),
+        mlp=SimpleNamespace(gate_up=object(), down=object()),
     )
     weights = SimpleNamespace(
         config=SimpleNamespace(draft=draft_cfg),
@@ -3116,16 +3116,24 @@ def test_kuiper_megamoe_error_flag_zero_ranges_route_flags_and_cubin_tmp(tmp_pat
     assert int(rt.error_flag.numel() * rt.error_flag.element_size()) == 4
     assert int(rt.error_flag.item()) == 0
 
-    # Expose CUDA-tagged views for all runtime scratch tensors and verify export_zero_ranges includes error_flag
-    # and excludes -1-initialized src2dst.
-    for attr in (*mega_mod.Glm53MegaRuntime._ZERO_RANGE_ATTRS, "src2dst"):
+    # Expose CUDA-tagged views for all runtime scratch tensors and verify export_zero_ranges covers every
+    # runtime scratch buffer, including error_flag and src2dst (overwritten on every route launch).
+    assert "src2dst" in mega_mod.Glm53MegaRuntime._ZERO_RANGE_ATTRS
+    for attr in mega_mod.Glm53MegaRuntime._ZERO_RANGE_ATTRS:
         setattr(rt, attr, _FakeCudaTensor(getattr(rt, attr)))
     rt_ranges = rt.export_zero_ranges()
     helper_ranges = kuiper_mega_zero_ranges(rt)
     assert rt_ranges == helper_ranges
+    assert len(rt_ranges) == len(mega_mod.Glm53MegaRuntime._ZERO_RANGE_ATTRS)
     err_entry = (int(rt.error_flag.data_ptr()), 4)
+    src2dst_entry = (int(rt.src2dst.data_ptr()), int(rt.src2dst.numel() * rt.src2dst.element_size()))
     assert err_entry in rt_ranges
-    assert int(rt.src2dst.data_ptr()) not in {ptr for ptr, _ in rt_ranges}
+    assert src2dst_entry in rt_ranges
+    # Fallback helper path without export_zero_ranges stays aligned with _ZERO_RANGE_ATTRS.
+    fallback_rt = SimpleNamespace(
+        **{attr: getattr(rt, attr) for attr in mega_mod.Glm53MegaRuntime._ZERO_RANGE_ATTRS}
+    )
+    assert kuiper_mega_zero_ranges(fallback_rt) == rt_ranges
 
     # PreparedKuiperMegaMoE.forward defaults error_flag to runtime.error_flag and honors explicit override.
     seen_route_err: list[torch.Tensor | None] = []
@@ -3614,6 +3622,16 @@ def test_glm5_attention_cache_only_full_indexer_skips_query_and_selector_stack(m
 
     monkeypatch.setattr(fp8_idx_mod, "register_finalizer", lambda _s, fn: finalizers.append(fn))
 
+    def _cpu_rms_norm(x, weight, out, eps, *, round_before_weight=False):
+        xf = x.to(torch.float32)
+        normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        if round_before_weight:
+            out.copy_(normed.to(x.dtype) * weight)
+        else:
+            out.copy_((normed * weight.to(torch.float32)).to(out.dtype))
+
+    monkeypatch.setattr(glm5_attention, "rms_norm", _cpu_rms_norm)
+
     rows, hidden = 4, 6144
     cfg = Glm5Config.from_dict(
         {
@@ -3695,3 +3713,245 @@ def test_glm5_attention_cache_only_full_indexer_skips_query_and_selector_stack(m
             name="bad.idx",
             workspace=None,
         )
+
+
+def test_glm5_estimate_hbm_bytes_static_tier3_and_all_hbm_alignment():
+    """Verify _estimate_hbm_bytes matches bootstrap.py/decoder.py arenas across dynamic, static, and all-HBM placements."""
+    from hyperflare_recipes.components.three_tier_moe import (
+        DynamicMoverConfig,
+        LayerTierPlacement,
+        ModelTierPlacement,
+        PARALLAX_BODY_ARENA_BYTES,
+        parallax_prefill_stager_bytes,
+        parallax_prefill_stager_rows,
+        resolve_tier_placement,
+    )
+    from hyperflare_recipes.recipes.glm5 import recipe as glm5_recipe
+
+    params = GLM5_RECIPE.parameters
+    ctx = ParameterContext(world_size=1)
+    moe_layers = (*range(3, 78), 78)
+    n_layers = len(moe_layers)
+    base_hbm = glm5_recipe._RANK0_TARGET_BASE_BF16_BYTES + glm5_recipe._RANK0_MTP_BASE_HBM_BYTES
+    expert_bytes = glm5_recipe._EXPERT_NVFP4_BYTES
+
+    dyn_134 = params._resolved_placement()
+    static_134 = resolve_tier_placement(
+        {"default": {"counts": [134, 0, 122]}, "dynamic_mover": {"enabled": False}},
+        moe_layer_indices=moe_layers,
+        num_experts=256,
+    )
+    static_255 = resolve_tier_placement(
+        {"default": {"counts": [255, 0, 1]}, "dynamic_mover": {"enabled": False}},
+        moe_layer_indices=moe_layers,
+        num_experts=256,
+    )
+    all_hbm_256 = resolve_tier_placement(
+        {"default": {"counts": [256, 0, 0]}, "dynamic_mover": {"enabled": False}},
+        moe_layer_indices=moe_layers,
+        num_experts=256,
+    )
+
+    # 1) Static Tier-3 placement allocates body_arena + fallback TRT-LLM decode scratch, and omits prefill stager
+    #    and spare mover slots (independent of mega_moe because bootstrap skips MegaMoE when dynamic_layers is empty).
+    est_dyn_mega = params._estimate_hbm_bytes(
+        dyn_134, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
+    )
+    est_static_134_mega = params._estimate_hbm_bytes(
+        static_134, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
+    )
+    est_static_134_nom = params._estimate_hbm_bytes(
+        static_134, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=False
+    )
+    expected_static_134 = (
+        base_hbm
+        + (n_layers * 134) * expert_bytes
+        + PARALLAX_BODY_ARENA_BYTES
+        + glm5_recipe._FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES
+    )
+    assert est_static_134_mega == expected_static_134
+    assert est_static_134_nom == expected_static_134
+    dyn_stager_rows = parallax_prefill_stager_rows(
+        dyn_134.max_tier3_experts,
+        dyn_134.max_host_experts,
+        spare_slots=dyn_134.dynamic_mover.spare_slots,
+    )
+    dyn_stager_bytes = parallax_prefill_stager_bytes(
+        dyn_stager_rows,
+        hidden_size=glm5_recipe._HIDDEN_SIZE,
+        intermediate_size=glm5_recipe._MOE_INTERMEDIATE_SIZE,
+    )
+    assert est_dyn_mega - est_static_134_mega == (
+        n_layers * dyn_134.dynamic_mover.spare_slots * expert_bytes
+        + dyn_stager_bytes
+        + glm5_recipe._MEGA_MOE_SCRATCH_BYTES
+        - glm5_recipe._FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES
+    )
+
+    # 2) Static [255, 0, 1] charges body_arena + fallback TRT-LLM decode scratch and zero prefill stager.
+    est_static_255 = params._estimate_hbm_bytes(
+        static_255, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
+    )
+    expected_static_255 = (
+        base_hbm
+        + (n_layers * 255) * expert_bytes
+        + PARALLAX_BODY_ARENA_BYTES
+        + glm5_recipe._FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES
+    )
+    assert est_static_255 == expected_static_255
+
+    # 3) All-HBM [256, 0, 0] omits prefill stager, body_arena, and decode MoE scratch completely.
+    est_all_hbm_mega = params._estimate_hbm_bytes(
+        all_hbm_256, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
+    )
+    est_all_hbm_nom = params._estimate_hbm_bytes(
+        all_hbm_256, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=False
+    )
+    expected_all_hbm = base_hbm + (n_layers * 256) * expert_bytes
+    assert est_all_hbm_mega == expected_all_hbm
+    assert est_all_hbm_nom == expected_all_hbm
+    assert est_static_255 - est_all_hbm_mega == (
+        -n_layers * expert_bytes
+        + PARALLAX_BODY_ARENA_BYTES
+        + glm5_recipe._FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES
+    )
+
+    # 4) Synthetic placement with dynamic_mover=True where only MTP layer 78 has Tier-3 Grace (no dynamic target layers)
+    #    matches bootstrap.py (dynamic_layers is empty -> no stager, no MegaMoE, yes body_arena + fallback decode scratch).
+    mtp_only_t3 = ModelTierPlacement(
+        layers={
+            **{
+                idx: LayerTierPlacement(idx, 256, tuple(range(256)), (), ())
+                for idx in range(3, 78)
+            },
+            78: LayerTierPlacement(78, 256, tuple(range(255)), (), (255,)),
+        },
+        num_experts=256,
+        dynamic_mover=DynamicMoverConfig(enabled=True, movable_slots=32, spare_slots=1),
+    )
+    est_mtp_only_t3 = params._estimate_hbm_bytes(
+        mtp_only_t3, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
+    )
+    assert est_mtp_only_t3 == (
+        base_hbm
+        + (75 * 256 + 255) * expert_bytes
+        + PARALLAX_BODY_ARENA_BYTES
+        + glm5_recipe._FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES
+    )
+
+    # 5) adjust_weights_bytes propagates exact deltas for static Tier-3 and all-HBM placements.
+    base_bytes = GLM5_RECIPE.checkpoints[0].device_bytes
+    for spec, expected in (
+        ({"default": {"counts": [134, 0, 122]}, "dynamic_mover": {"enabled": False}}, expected_static_134),
+        ({"default": {"counts": [255, 0, 1]}, "dynamic_mover": {"enabled": False}}, expected_static_255),
+        ({"default": {"counts": [256, 0, 0]}, "dynamic_mover": {"enabled": False}}, expected_all_hbm),
+    ):
+        p = Glm5Parameters(speculation=params.speculation, tier_placement_json=json.dumps(spec))
+        assert p.adjust_weights_bytes(base_bytes, ctx) == expected
+
+
+def test_glm5_programmatic_zero_tier1_hbm_guards(tmp_path: Path, monkeypatch):
+    """Verify prepare_rank and PreparedThreeTierMoE reject programmatic zero-tier1_hbm / cute=None inputs cleanly."""
+    from hyperflare_recipes.components.three_tier_moe import GraceTier3Experts, PreparedThreeTierMoE
+    from hyperflare_recipes.components.weights import MLPWeights
+    from hyperflare_recipes.recipes.glm5 import bootstrap as glm5_bootstrap
+    from hyperflare_recipes.recipes.glm5.weights import ThreeTierMoEWeights
+
+    # 1) bootstrap.prepare_rank rejects zero Tier-1 HBM experts before touching weight loading.
+    cfg = Glm5Config.from_dict(
+        {
+            "model_type": "glm_moe_dsa",
+            "architectures": ["GlmMoeDsaForCausalLM"],
+            "num_hidden_layers": 5,
+            "first_k_dense_replace": 3,
+            "num_nextn_predict_layers": 0,
+        }
+    )
+    monkeypatch.setattr(glm5_bootstrap.torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        glm5_bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(metadata_path=tmp_path, shards=()),
+    )
+    monkeypatch.setattr(Glm5Config, "load", classmethod(lambda cls, _p: cfg))
+    load_called = False
+
+    def _forbid_load(*_a, **_kw):
+        nonlocal load_called
+        load_called = True
+        raise AssertionError("load_rank0_weights must not be called when tier1_hbm is empty")
+
+    monkeypatch.setattr(glm5_bootstrap, "load_rank0_weights", _forbid_load)
+
+    for placement_dict in (
+        {"default": {"counts": [0, 0, 256]}, "dynamic_mover": {"enabled": False}},
+        {"default": {"counts": [134, 0, 122]}, "3": {"counts": [0, 0, 256]}, "dynamic_mover": {"enabled": False}},
+    ):
+        prep_cfg = glm5_bootstrap.PreparationConfig(
+            parameters=Glm5Parameters(
+                max_concurrency=1,
+                prefill_chunk=64,
+                speculation=None,
+                tier_placement_json=json.dumps(placement_dict),
+            ),
+            devices=(0,),
+            context=256,
+            pages=4,
+            chat_template={"text": "", "sha256": "0" * 64},
+        )
+        with pytest.raises(ValueError, match="at least 1 Tier-1 HBM expert"):
+            glm5_bootstrap.prepare_rank(tmp_path, prep_cfg, rank=0, group=None, progress=None, core_storage=None)
+    assert not load_called
+
+    # 2) PreparedThreeTierMoE raises ValueError (not AttributeError) when tier1_hbm is None with preformatted TRT-LLM
+    #    Tier-3 weights (cute=None), whether or not trtllm_hbm_runner was supplied.
+    class _NoopOp:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def functional(self, **_kw):
+            return self
+
+    monkeypatch.setattr("hyperflare_recipes.components.mlp.PreparedMLP", _NoopOp)
+    monkeypatch.setattr("hyperflare_recipes.components.linear.UnquantizedProjection", _NoopOp)
+    monkeypatch.setattr("hyperflare_recipes.components.moe.PreparedRouter", _NoopOp)
+
+    weights = ThreeTierMoEWeights(
+        router=torch.zeros((8, 16), dtype=torch.bfloat16),
+        correction_bias=torch.zeros((8,), dtype=torch.float32),
+        shared=MLPWeights(
+            gate_up=torch.zeros((32, 16), dtype=torch.bfloat16),
+            down=torch.zeros((16, 16), dtype=torch.bfloat16),
+        ),
+        shared_intermediate_size=16,
+        tier1_hbm=None,
+        tier3_grace=GraceTier3Experts(
+            cute=None,
+            trtllm=SimpleNamespace(num_experts=8),
+            grace_preformatted_trtllm=True,
+        ),
+        tier_maps=(
+            torch.full((8,), -1, dtype=torch.int32),
+            torch.arange(8, dtype=torch.int32),
+        ),
+        placement=SimpleNamespace(),
+        dynamic_tier=None,
+    )
+    class _DummyRunner:
+        pass
+
+    source = torch.zeros((4, 16), dtype=torch.bfloat16)
+    for runner in (None, _DummyRunner()):
+        with pytest.raises(ValueError, match=r"tier3_grace\.cute"):
+            PreparedThreeTierMoE(
+                layer_idx=3,
+                moe_step_idx=0,
+                source=source,
+                weights=weights,
+                trtllm_hbm_runner=runner,  # type: ignore[arg-type]
+                num_experts=8,
+                top_k=2,
+                session=SimpleNamespace(),
+                name="zero_t1_moe",
+                workspace=None,
+            )

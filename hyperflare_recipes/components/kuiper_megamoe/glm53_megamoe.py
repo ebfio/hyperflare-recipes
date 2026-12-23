@@ -896,6 +896,7 @@ class Glm53MegaRuntime:
         "scales",
         "slot_gammas",
         "row_pick",
+        "src2dst",
         "tile_expert",
         "tile_end",
         "num_tiles",

@@ -619,9 +619,12 @@ __global__ void sm103_selective_stage_request_kernel(
             const uint32_t off = s_off;
             const uint32_t capped = s_capped;
             for (uint32_t k = 0u; k < capped; ++k) {
-                const int32_t src_row = cold_src_experts[k];
+                // Preserve 1-to-1 compact slot alignment with the persistent worker path
+                // (stage_cold_rows clamping): out-of-range entries stage dummy row 0 into
+                // unused slot off + k (has_host guarantees num_host_rows > 0u).
+                int32_t src_row = cold_src_experts[k];
                 if (src_row < 0 || static_cast<uint32_t>(src_row) >= num_host_rows) {
-                    continue;
+                    src_row = 0;
                 }
                 const uint64_t src_idx = static_cast<uint64_t>(src_row);
                 const uint64_t dst_idx = static_cast<uint64_t>(off + k);
