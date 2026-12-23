@@ -638,6 +638,7 @@ __global__ void sm103_selective_stage_request_kernel(
             }
             __syncthreads();
             if (threadIdx.x == 0) {
+                asm volatile("fence.proxy.async.global;" ::: "memory");
                 asm volatile("fence.acq_rel.gpu;" ::: "memory");
                 *req_seq_out = 0u;
             }

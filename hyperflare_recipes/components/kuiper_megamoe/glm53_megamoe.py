@@ -46,6 +46,43 @@ except ImportError:  # Allow offline CPU math/layout/ABI verification without b1
     _b12x_device = None
 
 
+COOPERATIVE_GRID_POLICY = "fixed"
+
+
+def _cu_function_handle(fn: Any) -> int:
+    """Resolve a positive integer CUfunction handle when available."""
+    if isinstance(fn, int):
+        return fn if fn > 0 else 0
+    try:
+        handle = int(fn)
+    except (TypeError, ValueError):
+        return 0
+    return handle if handle > 0 else 0
+
+
+def _record_fixed_grid_policy(fn: Any) -> None:
+    """Record explicit ``fixed`` grid policy when Ignition's cooperative policy tracker is active."""
+    try:
+        from ignition.runtime_patches import static_triton as _static_triton
+    except ImportError:
+        return
+    has_tracker = getattr(_static_triton, "_has_active_cooperative_policy_tracker", None)
+    if callable(has_tracker):
+        policy_active = bool(has_tracker())
+    else:
+        policy_local = getattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", None)
+        policy_active = bool(getattr(policy_local, "stack", None))
+    if not policy_active:
+        return
+    record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
+    if not callable(record_policy):
+        return
+    fn_handle = _cu_function_handle(fn)
+    if fn_handle <= 0:
+        raise ValueError(f"fixed-grid CUfunction handle must be a positive integer, got {fn!r}")
+    record_policy(fn_handle, COOPERATIVE_GRID_POLICY)
+
+
 def require_min_compute_sms(
     required_sms: int,
     *,
@@ -54,13 +91,20 @@ def require_min_compute_sms(
     available_sms: int | None = None,
     owner: str = "Glm53MegaMoE",
 ) -> None:
-    """Enforce active SM co-residency and record ``min_compute_sms`` during CUDA graph capture."""
+    """Enforce active SM co-residency and record ``min_compute_sms`` during CUDA graph capture.
+
+    Fails closed whenever ``b12x._lib.utils.device`` is unavailable during a CUDA launch,
+    active graph capture, or explicit SM co-residency check.
+    """
     mod = _b12x_device
     if mod is None:
         try:
             from b12x._lib.utils import device as mod
-        except ImportError:
-            return
+        except ImportError as exc:
+            raise RuntimeError(
+                f"{owner} requires b12x._lib.utils.device.require_min_compute_sms to enforce "
+                f"active SM co-residency and record min_compute_sms={int(required_sms)}"
+            ) from exc
     mod.require_min_compute_sms(
         required_sms,
         device=device,
@@ -1134,6 +1178,7 @@ class Glm53MegaRuntime:
             stream=launch_stream,
             owner="Glm53RouteMega",
         )
+        _record_fixed_grid_policy(self.fn_route)
         attrs = []
         if pdl:
             a = self.cu.CUlaunchAttribute()
@@ -1217,12 +1262,17 @@ class Glm53MegaRuntime:
             *[m.getPtr() for m in maps],
         )
         launch_stream = self._stream()
+        # launch_mega uses a fixed 2-CTA-cluster grid (gridDimX == self.sms, clusterDim.x == 2)
+        # where static first-wave task claims and done_ctas == num_sms - 1 require full grid
+        # co-residency. Record the exact fixed-grid floor (self.sms) and explicit "fixed" policy
+        # so exported cores fail closed on smaller SM103 partitions instead of deadlocking/trapping.
         require_min_compute_sms(
-            2 * (lane + 1),
+            self.sms,
             device=self.device,
             stream=launch_stream,
             owner="Glm53Nvfp4MegaMoE",
         )
+        _record_fixed_grid_policy(self.fn_mega)
         attrs = []
         a_cl = self.cu.CUlaunchAttribute()
         a_cl.id = self.cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION

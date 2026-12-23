@@ -3283,10 +3283,13 @@ def test_glm5_weight_loader_skips_t2_map_persistence(monkeypatch):
 
 
 def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path, monkeypatch):
-    """Verify launch_route/launch_mega record true min_compute_sms floors and do not bake SM count into cubin."""
-    from contextlib import nullcontext
+    """Verify launch_route/launch_mega record fixed-grid min_compute_sms floors, policy, and SM-independent cubin."""
+    import builtins
+    from contextlib import contextmanager, nullcontext
+    import threading
 
     from b12x._lib.utils.device import track_capture_min_compute_sms
+    from ignition.runtime_patches import static_triton as _static_triton
 
     class _FakeAttrVal:
         def __init__(self):
@@ -3306,7 +3309,17 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
         attrs = None
         numAttrs = 0
 
-    launches: list[tuple[bytes, int]] = []
+    FN_MEGA_INFO = 0x1001
+    FN_MEGA_IMPL = 0x1002
+    FN_ROUTE_IMPL = 0x2001
+    FN_ROUTE_INFO = 0x2002
+    FN_NAMES = {
+        FN_MEGA_INFO: b"glm53_mega_info",
+        FN_MEGA_IMPL: b"sm100_glm53_nvfp4_mega_impl",
+        FN_ROUTE_IMPL: b"glm53_route_mega_kernel",
+        FN_ROUTE_INFO: b"glm53_route_info_kernel",
+    }
+    launches: list[tuple[int, int]] = []
 
     class _FakeCu:
         CUresult = SimpleNamespace(CUDA_SUCCESS=0)
@@ -3333,15 +3346,19 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
 
         @staticmethod
         def cuModuleEnumerateFunctions(_n, _mod):
-            return (0, [b"glm53_mega_info", b"sm100_glm53_nvfp4_mega_impl"])
+            return (0, [FN_MEGA_INFO, FN_MEGA_IMPL])
 
         @staticmethod
         def cuFuncGetName(fn):
-            return (0, fn)
+            return (0, FN_NAMES[fn])
 
         @staticmethod
         def cuModuleGetFunction(_mod, name):
-            return (0, name)
+            if name == b"glm53_route_mega_kernel":
+                return (0, FN_ROUTE_IMPL)
+            if name == b"glm53_route_info_kernel":
+                return (0, FN_ROUTE_INFO)
+            raise KeyError(name)
 
         @staticmethod
         def cuFuncSetAttribute(*_a):
@@ -3353,7 +3370,7 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
             arg0_ptr = ctypes.c_void_p.from_address(params_addr).value
             buf_ptr = ctypes.c_void_p.from_address(arg0_ptr).value
             out = (ctypes.c_int32 * 8).from_address(buf_ptr)
-            if fn == b"glm53_mega_info":
+            if fn == FN_MEGA_INFO:
                 vals = [4096, 384, 512, ctypes.sizeof(mega_mod.MegaArgs), 128, 0, 0, 0]
             else:
                 vals = [
@@ -3372,7 +3389,7 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
 
         @staticmethod
         def cuLaunchKernelEx(cfg, fn, *_a):
-            launches.append((fn, int(cfg.gridDimX)))
+            launches.append((int(fn), int(cfg.gridDimX)))
             return 0
 
     dummy_cubin = tmp_path / "dummy.cubin"
@@ -3410,6 +3427,15 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
         compute_sms=152,
         build_dir=tmp_path / "build_152",
     )
+    rt_128 = mega_mod.Glm53MegaRuntime(
+        torch.device("cpu"),
+        hidden=256,
+        inter=128,
+        max_tiles=4,
+        max_tokens=64,
+        compute_sms=128,
+        build_dir=tmp_path / "build_128",
+    )
     rt_112 = mega_mod.Glm53MegaRuntime(
         torch.device("cpu"),
         hidden=256,
@@ -3419,13 +3445,12 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
         compute_sms=112,
         build_dir=tmp_path / "build_112",
     )
-    # 1. Cubin wrapper & hash inputs are SM-count independent (no export-device kNumSMs baked in).
-    assert rt_152.sms == 152
-    assert rt_112.sms == 112
-    assert len(mega_build_hashes) == 2
-    assert mega_build_hashes[0] == mega_build_hashes[1]
+    # 1. Cubin wrapper & hash inputs are SM-count independent across full and reduced SM partitions.
+    assert (rt_152.sms, rt_128.sms, rt_112.sms) == (152, 128, 112)
+    assert len(mega_build_hashes) == 3
+    assert mega_build_hashes[0] == mega_build_hashes[1] == mega_build_hashes[2]
 
-    # 2. launch_route records exact true SM floor 48 + T (up to 112 for T=64), never full SKU 152.
+    # 2. launch_route records exact fixed-grid SM floor 48 + T (up to 112 for T=64).
     router_w = torch.zeros((mega_mod.GLM53_EXPERTS, 256), dtype=torch.bfloat16)
     a1 = torch.ones((1,), dtype=torch.float32)
     for tokens in (1, 16, 64):
@@ -3441,8 +3466,10 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
                 flags=mega_mod.ROUTE_F_MEGA,
             )
         assert sm_tr["min_compute_sms"] == 48 + tokens
+        assert launches[-1] == (FN_ROUTE_IMPL, 48 + tokens)
 
-    # 3. launch_mega records true minimum SM floor 2 * (lane_clusters + 1), never pinning export SM count 152.
+    # 3. launch_mega launches fixed gridDimX == rt.sms and records matching full-grid min_compute_sms == rt.sms
+    #    across full (152) and reduced-SM (128, 112) runtimes so exported cores cannot deadlock on smaller partitions.
     fake_scale = torch.ones((4,), dtype=torch.float32)
     fake_map = SimpleNamespace(getPtr=lambda: 0)
     fake_weights = SimpleNamespace(
@@ -3462,26 +3489,60 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
         map_s2_host=fake_map,
     )
     y = torch.zeros((16, 256), dtype=torch.bfloat16)
-    for lane in (1, 4, 6):
-        with track_capture_min_compute_sms() as sm_tr:
-            rt_152.launch_mega(fake_weights, y, tokens=16, lane=lane)  # type: ignore[arg-type]
-        assert sm_tr["min_compute_sms"] == 2 * (lane + 1)
+    for rt in (rt_152, rt_128, rt_112):
+        for lane in (1, 4, 6):
+            with track_capture_min_compute_sms() as sm_tr:
+                rt.launch_mega(fake_weights, y, tokens=16, lane=lane)  # type: ignore[arg-type]
+            assert sm_tr["min_compute_sms"] == rt.sms
+            assert launches[-1] == (FN_MEGA_IMPL, rt.sms)
 
-    # 4. Combined route(T=64) + mega(lane=4) capture records 112 (route floor), not export SKU 152.
-    with track_capture_min_compute_sms() as sm_tr:
-        rt_152.launch_route(
-            x=torch.zeros((64, 256), dtype=torch.bfloat16),
-            router_w=router_w,
-            correction_bias=None,
-            a1_gscale=a1,
-            layer=0,
-            route_scale=2.5,
-            flags=mega_mod.ROUTE_F_MEGA,
+    # 4. Combined route(T=64) + mega(lane=4) capture records max(112, rt.sms) == rt.sms and explicit "fixed" policy.
+    track_policies = getattr(_static_triton, "track_capture_cooperative_policies", None)
+    if track_policies is None:
+        policy_local = threading.local()
+
+        def _fallback_record_policy(function: int, policy: str) -> None:
+            stack = getattr(policy_local, "stack", None)
+            if stack:
+                stack[-1][int(function)] = policy
+
+        @contextmanager
+        def _fallback_track_policies():
+            entry: dict[int, str] = {}
+            policy_local.stack = [entry]
+            try:
+                yield entry
+            finally:
+                policy_local.stack.pop()
+
+        monkeypatch.setattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", policy_local, raising=False)
+        monkeypatch.setattr(
+            _static_triton,
+            "_has_active_cooperative_policy_tracker",
+            lambda: bool(getattr(policy_local, "stack", None)),
+            raising=False,
         )
-        rt_152.launch_mega(fake_weights, torch.zeros((64, 256), dtype=torch.bfloat16), tokens=64, lane=4)  # type: ignore[arg-type]
-    assert sm_tr["min_compute_sms"] == 112
+        monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", _fallback_record_policy, raising=False)
+        track_policies = _fallback_track_policies
 
-    # 5. Verify exact owner names and fail-closed rejection when active SM partition is below floor.
+    assert mega_mod.COOPERATIVE_GRID_POLICY == "fixed"
+    for rt in (rt_152, rt_128, rt_112):
+        with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
+            rt.launch_route(
+                x=torch.zeros((64, 256), dtype=torch.bfloat16),
+                router_w=router_w,
+                correction_bias=None,
+                a1_gscale=a1,
+                layer=0,
+                route_scale=2.5,
+                flags=mega_mod.ROUTE_F_MEGA,
+            )
+            rt.launch_mega(fake_weights, torch.zeros((64, 256), dtype=torch.bfloat16), tokens=64, lane=4)  # type: ignore[arg-type]
+        assert sm_tr["min_compute_sms"] == rt.sms
+        assert pol_tr == {FN_ROUTE_IMPL: "fixed", FN_MEGA_IMPL: "fixed"}
+
+    # 5. Verify exact owner names and fail-closed rejection when active SM partition is below floor
+    #    (including 112 <= available_sms < 152 for a 152-SM MegaMoE core).
     seen_owners: list[tuple[int, str]] = []
     orig_require = mega_mod.require_min_compute_sms
 
@@ -3500,10 +3561,30 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
         flags=mega_mod.ROUTE_F_MEGA,
     )
     rt_152.launch_mega(fake_weights, y, tokens=16, lane=4)  # type: ignore[arg-type]
-    assert seen_owners == [(64, "Glm53RouteMega"), (10, "Glm53Nvfp4MegaMoE")]
+    rt_128.launch_mega(fake_weights, y, tokens=16, lane=4)  # type: ignore[arg-type]
+    assert seen_owners == [
+        (64, "Glm53RouteMega"),
+        (152, "Glm53Nvfp4MegaMoE"),
+        (128, "Glm53Nvfp4MegaMoE"),
+    ]
 
     with pytest.raises(ValueError, match="Glm53RouteMega requires 112 co-resident SMs"):
         orig_require(112, available_sms=100, owner="Glm53RouteMega")
+    with pytest.raises(ValueError, match="Glm53Nvfp4MegaMoE requires 152 co-resident SMs"):
+        orig_require(152, available_sms=128, owner="Glm53Nvfp4MegaMoE")
+
+    # 6. require_min_compute_sms fails closed when b12x._lib.utils.device is unavailable during launch/capture.
+    orig_import = builtins.__import__
+
+    def _block_b12x_import(name, *args, **kwargs):
+        if name == "b12x" or name.startswith("b12x."):
+            raise ImportError("simulated missing b12x")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(mega_mod, "_b12x_device", None)
+    monkeypatch.setattr(builtins, "__import__", _block_b12x_import)
+    with pytest.raises(RuntimeError, match="requires b12x._lib.utils.device.require_min_compute_sms"):
+        orig_require(152, owner="Glm53Nvfp4MegaMoE")
 
 
 def test_glm5_attention_cache_only_full_indexer_skips_query_and_selector_stack(monkeypatch):

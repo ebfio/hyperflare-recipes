@@ -37,13 +37,18 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
   Because `glm53_route_mega_kernel` launches `48 + T` co-resident CTAs with
   cross-CTA barriers, `kuiper_megamoe` requires at least `48 + max_tokens`
   (`112` for default `M <= 64`) even compute SMs (after subtracting any
-  persistent mover worker SMs), while `sm100_glm53_nvfp4_mega_impl` derives
-  `num_sms = gridDim.x` and `num_clusters = gridDim.x / 2` at runtime (requiring
-  only `2 * (lane_clusters + 1)` SMs rather than baking export-device SM count
-  into the cubin) so runtime grid clamping works across SM103 partitions. Both
-  launches record their true `min_compute_sms` floor during CUDA graph capture
-  via `require_min_compute_sms` (`48 + T`, up to `112` for `M <= 64`, for
-  routing and `2 * (lane_clusters + 1)` for MegaMoE). Internal wait timeouts
+  persistent mover worker SMs). `sm100_glm53_nvfp4_mega_impl` derives
+  `num_sms = gridDim.x` and `num_clusters = gridDim.x / 2` at runtime (so one
+  cubin supports any even SM103 compute-SM partition `>= 48 + max_tokens`),
+  while `launch_mega` launches a fixed 2-CTA-cluster grid (`gridDimX = self.sms`,
+  `clusterDim.x = 2`) with static first-wave claims and `done_ctas == num_sms - 1`
+  epoch close that require full grid co-residency. Both launches record their
+  exact fixed-grid `min_compute_sms` floor during CUDA graph capture via
+  `require_min_compute_sms` (`48 + T`, up to `112` for `M <= 64`, for routing
+  and `self.sms` for MegaMoE, plus explicit `COOPERATIVE_GRID_POLICY_FIXED`
+  when cooperative policy tracking is active), so exported cores require
+  `>= self.sms` compute SMs and fail closed on smaller partitions rather than
+  attempting runtime grid clamping. Internal wait timeouts
   fail closed by recording fault bits into the plain device `error_flag`
   bitmask (`.sys` release) and executing `trap;` (`DEFAULT_MEGA_TRAP_ON_TIMEOUT
   = True`). Passing `--no-mega-moe` falls back to per-shape
@@ -115,24 +120,24 @@ single 256 GiB GB300 at default `--max-concurrency 16`).
 - **CPU contract tests:** `pytest tests/recipes/test_glm5_parallax_cpu.py`
 - **SM103 CUDA parity tests:** `pytest tests/recipes/test_glm5_parallax_cuda.py`
 - **Qualification:** On single-GPU TP1 NVIDIA DGX Station GB300 (`SM103`),
-  SM103-native DFlash2 is verified end-to-end under strict `allow_pinned=False`
-  transient scoping; default legacy L=78 MTP and `--no-mega-moe` were verified
-  prior to strict transient scoping and remain to be re-qualified alongside the
-  newly added `launch_mega` Layer-2 CUDA test:
+  Layer-2 SM103 CUDA parity (`tests/recipes/test_glm5_parallax_cuda.py`) passed
+  11/11 on GB300 at `50cad25`; post-rewrite Layer-3 `ignition export` + native
+  `flare run` qualification under strict `allow_pinned=False` transient scoping
+  and the updated MegaMoE/mover kernels remains pending on GB300:
   - Layer-2 CUDA numerical parity (`tests/recipes/test_glm5_parallax_cuda.py`):
-    prior 9 tests passed on GB300; new end-to-end `launch_route` +
-    `launch_mega` / `flare::glm53_nvfp4_megamoe` + simulated mover-swap and
-    `_parallax_*` prefill Triton kernel parity tests are added and pending GB300
-    re-run.
-  - SM103-native DFlash2 (`130 HBM / 126 Grace`, `--max-concurrency 16`,
-    `--speculative-graph-budget 64`, including a `7,030`-token chunked-prefill
-    prompt) is verified end-to-end on GB300 via `ignition export` + native
-    `flare run` under strict `allow_pinned=False` transient scoping.
-  - Default legacy L=78 MTP (`134 HBM / 122 Grace`, `--max-concurrency 16`) and
-    `--no-mega-moe` fallback (`--max-concurrency 15` ceiling at default
-    `134 HBM / 122 Grace` placement) were verified end-to-end on GB300 at
-    revision `df721b40` prior to strict transient scoping and remain to be
-    re-verified under strict `allow_pinned=False` scoping.
+    11/11 passed on GB300 at `50cad25` (`64.71s`, including end-to-end
+    `launch_route` + `launch_mega` / `flare::glm53_nvfp4_megamoe` exact
+    ModelOpt W4A4 reference parity `rel_w4a4 = 0.000528–0.001413`, bit-exact
+    mover swap `rtol=0, atol=0`, and `_parallax_*` prefill Triton kernels;
+    re-run pending after the `mover_kernels.cu` host-fallback
+    `fence.proxy.async.global` addition).
+  - Default legacy L=78 MTP (`134 HBM / 122 Grace`, `--max-concurrency 16`),
+    SM103-native DFlash2 (`130 HBM / 126 Grace`, `--max-concurrency 16`,
+    `--speculative-graph-budget 64`), and `--no-mega-moe` fallback
+    (`--max-concurrency 15` ceiling at default `134 HBM / 122 Grace` placement)
+    remain to be qualified end-to-end on GB300 via `ignition export` + native
+    `flare run` on the final post-rewrite kernels under strict
+    `allow_pinned=False` transient scoping.
   - A dedicated `qualify/` checkpoint reference parity harness and live serving
     qualification for optional flag combinations (`--no-mtp-index-share`,
     `--online-mxfp8`, `--prompt-logprobs`) remain tracked in
