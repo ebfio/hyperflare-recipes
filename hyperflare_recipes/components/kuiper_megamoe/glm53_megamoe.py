@@ -46,43 +46,6 @@ except ImportError:  # Allow offline CPU math/layout/ABI verification without b1
     _b12x_device = None
 
 
-COOPERATIVE_GRID_POLICY = "fixed"
-
-
-def _cu_function_handle(fn: Any) -> int:
-    """Resolve a positive integer CUfunction handle when available."""
-    if isinstance(fn, int):
-        return fn if fn > 0 else 0
-    try:
-        handle = int(fn)
-    except (TypeError, ValueError):
-        return 0
-    return handle if handle > 0 else 0
-
-
-def _record_fixed_grid_policy(fn: Any) -> None:
-    """Record explicit ``fixed`` grid policy when Ignition's cooperative policy tracker is active."""
-    try:
-        from ignition.runtime_patches import static_triton as _static_triton
-    except ImportError:
-        return
-    has_tracker = getattr(_static_triton, "_has_active_cooperative_policy_tracker", None)
-    if callable(has_tracker):
-        policy_active = bool(has_tracker())
-    else:
-        policy_local = getattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", None)
-        policy_active = bool(getattr(policy_local, "stack", None))
-    if not policy_active:
-        return
-    record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
-    if not callable(record_policy):
-        return
-    fn_handle = _cu_function_handle(fn)
-    if fn_handle <= 0:
-        raise ValueError(f"fixed-grid CUfunction handle must be a positive integer, got {fn!r}")
-    record_policy(fn_handle, COOPERATIVE_GRID_POLICY)
-
-
 def require_min_compute_sms(
     required_sms: int,
     *,
@@ -1179,7 +1142,6 @@ class Glm53MegaRuntime:
             stream=launch_stream,
             owner="Glm53RouteMega",
         )
-        _record_fixed_grid_policy(self.fn_route)
         attrs = []
         if pdl:
             a = self.cu.CUlaunchAttribute()
@@ -1263,17 +1225,18 @@ class Glm53MegaRuntime:
             *[m.getPtr() for m in maps],
         )
         launch_stream = self._stream()
-        # launch_mega uses a fixed 2-CTA-cluster grid (gridDimX == self.sms, clusterDim.x == 2)
-        # where static first-wave task claims and done_ctas == num_sms - 1 require full grid
-        # co-residency. Record the exact fixed-grid floor (self.sms) and explicit "fixed" policy
-        # so exported cores fail closed on smaller SM103 partitions instead of deadlocking/trapping.
+        # launch_mega uses a non-cooperative fixed 2-CTA-cluster grid (gridDimX == self.sms,
+        # clusterDim.x == 2, without CU_LAUNCH_ATTRIBUTE_COOPERATIVE) where static first-wave task
+        # claims and done_ctas == num_sms - 1 require full grid co-residency. Record the exact
+        # fixed-grid floor (self.sms) via min_compute_sms (without declaring cooperative_grid_policy,
+        # which Helios restricts to CU_LAUNCH_ATTRIBUTE_COOPERATIVE kernels) so exported cores fail
+        # closed on smaller SM103 partitions instead of deadlocking/trapping.
         require_min_compute_sms(
             self.sms,
             device=self.device,
             stream=launch_stream,
             owner="Glm53Nvfp4MegaMoE",
         )
-        _record_fixed_grid_policy(self.fn_mega)
         attrs = []
         a_cl = self.cu.CUlaunchAttribute()
         a_cl.id = self.cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION

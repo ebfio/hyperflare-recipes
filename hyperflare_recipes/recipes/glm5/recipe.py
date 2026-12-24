@@ -63,7 +63,7 @@ _DFLASH2_RING_PLANE_BYTES = 2048 * 8 * 128
 _PARALLAX_GRAPH_BYTES = 3584 << 20
 # Decode MoE scratch: MegaMoE shares one 46 MiB runtime arena, whereas --no-mega-moe allocates
 # per-shape TRT-LLM decode/verify runners (hbm + cold_direct) whose metadata buffers and graph state
-# exceed the MegaMoE arena by ~210 MiB, capping default 134/122 legacy MTP on a 256 GiB GB300 at C=15.
+# exceed the MegaMoE arena by ~210 MiB (both fit C=16 at default 133/123 on a 256 GiB GB300).
 _MEGA_MOE_SCRATCH_BYTES = 46 << 20
 _FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES = 256 << 20
 # Depth-matched packed DFlash2 token capacity default for TP1 Parallax (M <= 16 saturates 374 GB/s C2C).
@@ -133,10 +133,10 @@ class Glm5Parameters(RecipeParameters):
         group="capacity and compression",
         metavar="JSON_OR_PATH",
         scope=ParameterScope.TARGET_WEIGHT,
-        default_label="134 HBM / 122 Grace for MTP, 130 HBM / 126 Grace for DFlash2 (dynamic mover)",
+        default_label="133 HBM / 123 Grace for MTP, 130 HBM / 126 Grace for DFlash2 (dynamic mover)",
         help="JSON object or file path partitioning 256 routed experts per MoE layer across"
              " Tier 1 (GB300 HBM) and Tier 3 (Grace LPDDR5X C2C) with optional dynamic_mover config",
-        status_label=lambda v: "custom MoE placement" if v else "TP1 Parallax (134 HBM / 122 Grace)",
+        status_label=lambda v: "custom MoE placement" if v else "TP1 Parallax (133 HBM / 123 Grace)",
     )
     mega_moe: bool = param(
         True,
@@ -242,7 +242,7 @@ class Glm5Parameters(RecipeParameters):
         parts = super().status_parts(context)
         if self.tier_placement_json is None and self.is_dflash2:
             parts = [
-                "TP1 Parallax (130 HBM / 126 Grace)" if part == "TP1 Parallax (134 HBM / 122 Grace)" else part
+                "TP1 Parallax (130 HBM / 126 Grace)" if part == "TP1 Parallax (133 HBM / 123 Grace)" else part
                 for part in parts
             ]
         return parts
@@ -502,8 +502,8 @@ RECIPE = Recipe(
             architecture=ARCHITECTURE,
             # Exact sum of the 47 safetensors shards at revision db7d7d4f8803dc8599d4e97574bb43f8a7f8a333.
             stored_bytes=464_823_042_096,
-            # Default TP1 Parallax HBM footprint (134 HBM + 1 spare expert/layer across 75+1 MoE layers + stager/arena).
-            device_bytes=256_151_771_392,
+            # Default TP1 Parallax HBM footprint (133 HBM + 1 spare expert/layer across 75+1 MoE layers + stager/arena).
+            device_bytes=254_559_246_592,
             # Non-HBM initially cold Grace C2C experts (122/layer) + Grace-relocated embed_tokens.
             mapped_host_bytes=198_781_698_048,
             # L=78 MTP HBM share (non-routed MTP weights + 135 HBM slots).

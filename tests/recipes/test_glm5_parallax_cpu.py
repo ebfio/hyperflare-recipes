@@ -157,30 +157,30 @@ def test_glm5_parameters_default_tp1_parallax_and_validation():
 
     # Pin absolute _estimate_hbm_bytes totals alongside adjust_weights_bytes so constant drift cannot self-cancel.
     base_bytes = GLM5_RECIPE.checkpoints[0].device_bytes
-    assert base_bytes == 256_151_771_392
+    assert base_bytes == 254_559_246_592
     assert (
         params._estimate_hbm_bytes(
             placement, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
         )
-        == 256_151_771_392
+        == 254_559_246_592
     )
     assert (
         params._estimate_hbm_bytes(
             placement, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=False
         )
-        == 256_371_972_352
+        == 254_779_447_552
     )
     assert params.adjust_weights_bytes(base_bytes, ctx) == base_bytes
     no_mega = Glm5Parameters(speculation=params.speculation, mega_moe=False)
     assert no_mega.adjust_weights_bytes(base_bytes, ctx) == base_bytes + ((256 - 46) << 20)
 
-    # Status labels distinguish 134/122 legacy MTP from 130/126 DFlash2 default placement.
+    # Status labels distinguish 133/123 legacy MTP from 130/126 DFlash2 default placement.
     from dataclasses import replace as _replace
     from ignition import planning
     from ignition.errors import CapacityError
 
     status_ctx = ParameterContext(recipe=GLM5_RECIPE, checkpoint=GLM5_RECIPE.checkpoints[0], root=params, defaults=params)
-    assert "TP1 Parallax (134 HBM / 122 Grace)" in params.status_parts(status_ctx)
+    assert "TP1 Parallax (133 HBM / 123 Grace)" in params.status_parts(status_ctx)
     dflash_status_params = _replace(
         params,
         speculation=_replace(params.speculation, method="dflash2", packed_verification=True, graph_budget=64),
@@ -199,13 +199,20 @@ def test_glm5_parameters_default_tp1_parallax_and_validation():
         == 251_625_577_344
     )
 
-    # On a 256 GiB GB300 (249.9 GiB free), --no-mega-moe at default 134/122 caps legacy MTP at C=15.
-    gb300 = planning.Gpu(0, "NVIDIA GB300", "GPU-0000", 256703 << 20, int(249.9 * (1 << 30)), (10, 3))
+    # On an idle 256 GiB GB300 (~249.75 GiB NVML free), default 133/123 fits C=16 for both MegaMoE and --no-mega-moe,
+    # whereas an explicit 134/122 dynamic placement still exceeds the C=16 budget and caps at C=15.
+    gb300 = planning.Gpu(0, "NVIDIA GB300", "GPU-0000", 269_172_604_928, 268_172_066_816, (10, 3))
+    plan_default = planning.plan(GLM5_RECIPE, GLM5_RECIPE.checkpoints[0], (gb300,), selected=(0,), parameters=params, reserve_bytes=0)
+    assert plan_default.concurrency == 16
     no_mega_c16 = _replace(params, mega_moe=False, max_concurrency=16)
+    plan_no_mega_c16 = planning.plan(GLM5_RECIPE, GLM5_RECIPE.checkpoints[0], (gb300,), selected=(0,), parameters=no_mega_c16, reserve_bytes=0)
+    assert plan_no_mega_c16.concurrency == 16
+    tight_134_json = json.dumps({"default": {"counts": [134, 0, 122]}, "dynamic_mover": {"enabled": True}})
+    tight_no_mega_c16 = _replace(params, mega_moe=False, max_concurrency=16, tier_placement_json=tight_134_json)
     with pytest.raises(CapacityError):
-        planning.plan(GLM5_RECIPE, GLM5_RECIPE.checkpoints[0], (gb300,), selected=(0,), parameters=no_mega_c16, reserve_bytes=0)
-    no_mega_c15 = _replace(params, mega_moe=False, max_concurrency=15)
-    plan_c15 = planning.plan(GLM5_RECIPE, GLM5_RECIPE.checkpoints[0], (gb300,), selected=(0,), parameters=no_mega_c15, reserve_bytes=0)
+        planning.plan(GLM5_RECIPE, GLM5_RECIPE.checkpoints[0], (gb300,), selected=(0,), parameters=tight_no_mega_c16, reserve_bytes=0)
+    tight_no_mega_c15 = _replace(params, mega_moe=False, max_concurrency=15, tier_placement_json=tight_134_json)
+    plan_c15 = planning.plan(GLM5_RECIPE, GLM5_RECIPE.checkpoints[0], (gb300,), selected=(0,), parameters=tight_no_mega_c15, reserve_bytes=0)
     assert plan_c15.concurrency == 15
 
 
@@ -3504,7 +3511,9 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
             assert sm_tr["min_compute_sms"] == rt.sms
             assert launches[-1] == (FN_MEGA_IMPL, rt.sms)
 
-    # 4. Combined route(T=64) + mega(lane=4) capture records max(112, rt.sms) == rt.sms and explicit "fixed" policy.
+    # 4. Combined route(T=64) + mega(lane=4) capture records max(112, rt.sms) == rt.sms and emits no
+    #    cooperative_grid_policies (neither kernel sets CU_LAUNCH_ATTRIBUTE_COOPERATIVE, so Helios
+    #    enforces the fixed-grid floor via min_compute_sms and rejects cooperative_grid_policy bindings).
     track_policies = getattr(_static_triton, "track_capture_cooperative_policies", None)
     if track_policies is None:
         policy_local = threading.local()
@@ -3533,7 +3542,8 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
         monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", _fallback_record_policy, raising=False)
         track_policies = _fallback_track_policies
 
-    assert mega_mod.COOPERATIVE_GRID_POLICY == "fixed"
+    assert not hasattr(mega_mod, "COOPERATIVE_GRID_POLICY")
+    assert not hasattr(mega_mod, "_record_fixed_grid_policy")
     for rt in (rt_152, rt_128, rt_112):
         with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
             rt.launch_route(
@@ -3547,7 +3557,7 @@ def test_kuiper_megamoe_min_compute_sms_and_sm_independent_cubin(tmp_path: Path,
             )
             rt.launch_mega(fake_weights, torch.zeros((64, 256), dtype=torch.bfloat16), tokens=64, lane=4)  # type: ignore[arg-type]
         assert sm_tr["min_compute_sms"] == rt.sms
-        assert pol_tr == {FN_ROUTE_IMPL: "fixed", FN_MEGA_IMPL: "fixed"}
+        assert pol_tr == {}
 
     # 5. Verify exact owner names and fail-closed rejection when active SM partition is below floor
     #    (including 112 <= available_sms < 152 for a 152-SM MegaMoE core).
@@ -3735,9 +3745,9 @@ def test_glm5_estimate_hbm_bytes_static_tier3_and_all_hbm_alignment():
     base_hbm = glm5_recipe._RANK0_TARGET_BASE_BF16_BYTES + glm5_recipe._RANK0_MTP_BASE_HBM_BYTES
     expert_bytes = glm5_recipe._EXPERT_NVFP4_BYTES
 
-    dyn_134 = params._resolved_placement()
-    static_134 = resolve_tier_placement(
-        {"default": {"counts": [134, 0, 122]}, "dynamic_mover": {"enabled": False}},
+    dyn_default = params._resolved_placement()
+    static_133 = resolve_tier_placement(
+        {"default": {"counts": [133, 0, 123]}, "dynamic_mover": {"enabled": False}},
         moe_layer_indices=moe_layers,
         num_experts=256,
     )
@@ -3755,34 +3765,34 @@ def test_glm5_estimate_hbm_bytes_static_tier3_and_all_hbm_alignment():
     # 1) Static Tier-3 placement allocates body_arena + fallback TRT-LLM decode scratch, and omits prefill stager
     #    and spare mover slots (independent of mega_moe because bootstrap skips MegaMoE when dynamic_layers is empty).
     est_dyn_mega = params._estimate_hbm_bytes(
-        dyn_134, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
+        dyn_default, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
     )
-    est_static_134_mega = params._estimate_hbm_bytes(
-        static_134, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
+    est_static_133_mega = params._estimate_hbm_bytes(
+        static_133, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=True
     )
-    est_static_134_nom = params._estimate_hbm_bytes(
-        static_134, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=False
+    est_static_133_nom = params._estimate_hbm_bytes(
+        static_133, online_mxfp8=False, is_dflash2=False, is_legacy_mtp=True, mega_moe=False
     )
-    expected_static_134 = (
+    expected_static_133 = (
         base_hbm
-        + (n_layers * 134) * expert_bytes
+        + (n_layers * 133) * expert_bytes
         + PARALLAX_BODY_ARENA_BYTES
         + glm5_recipe._FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES
     )
-    assert est_static_134_mega == expected_static_134
-    assert est_static_134_nom == expected_static_134
+    assert est_static_133_mega == expected_static_133
+    assert est_static_133_nom == expected_static_133
     dyn_stager_rows = parallax_prefill_stager_rows(
-        dyn_134.max_tier3_experts,
-        dyn_134.max_host_experts,
-        spare_slots=dyn_134.dynamic_mover.spare_slots,
+        dyn_default.max_tier3_experts,
+        dyn_default.max_host_experts,
+        spare_slots=dyn_default.dynamic_mover.spare_slots,
     )
     dyn_stager_bytes = parallax_prefill_stager_bytes(
         dyn_stager_rows,
         hidden_size=glm5_recipe._HIDDEN_SIZE,
         intermediate_size=glm5_recipe._MOE_INTERMEDIATE_SIZE,
     )
-    assert est_dyn_mega - est_static_134_mega == (
-        n_layers * dyn_134.dynamic_mover.spare_slots * expert_bytes
+    assert est_dyn_mega - est_static_133_mega == (
+        n_layers * dyn_default.dynamic_mover.spare_slots * expert_bytes
         + dyn_stager_bytes
         + glm5_recipe._MEGA_MOE_SCRATCH_BYTES
         - glm5_recipe._FALLBACK_TRTLLM_DECODE_SCRATCH_BYTES
@@ -3842,7 +3852,7 @@ def test_glm5_estimate_hbm_bytes_static_tier3_and_all_hbm_alignment():
     # 5) adjust_weights_bytes propagates exact deltas for static Tier-3 and all-HBM placements.
     base_bytes = GLM5_RECIPE.checkpoints[0].device_bytes
     for spec, expected in (
-        ({"default": {"counts": [134, 0, 122]}, "dynamic_mover": {"enabled": False}}, expected_static_134),
+        ({"default": {"counts": [133, 0, 123]}, "dynamic_mover": {"enabled": False}}, expected_static_133),
         ({"default": {"counts": [255, 0, 1]}, "dynamic_mover": {"enabled": False}}, expected_static_255),
         ({"default": {"counts": [256, 0, 0]}, "dynamic_mover": {"enabled": False}}, expected_all_hbm),
     ):
