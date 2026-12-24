@@ -553,6 +553,7 @@ class Sm103PreparedContext:
         runtime=None,
         coordinator=None,
         compact_prefill=False,
+        compute_sms: int | None = None,
         examples=None,
     ):
         c, a = weights.config.draft, weights.config.draft.attention
@@ -565,6 +566,7 @@ class Sm103PreparedContext:
         _, kv_heads = a.local(weights.shard)
         self.kv_heads, self.key_dim, self.value_dim = kv_heads, a.key_dim, a.value_dim
         self.inverse = _inverse(a, auxiliary.device)
+        proj_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
         local = declaration_tensor(
             examples,
             "dflash.context.local",
@@ -582,6 +584,7 @@ class Sm103PreparedContext:
             session=session,
             name=name + ".project",
             workspace=workspace,
+            **proj_kw,
         ).functional(session=session)
         self.gather = PreparedChunkedAllGather(
             local,
@@ -602,6 +605,7 @@ class Sm103PreparedContext:
             session=session,
             name=name + ".kv",
             workspace=workspace,
+            **proj_kw,
         ).functional(session=session)
         self.layers = []
         for index, layer in enumerate(weights.draft.layers):
@@ -808,10 +812,12 @@ class Sm103DraftAttention:
         name,
         workspace,
         inverse=None,
+        compute_sms: int | None = None,
     ):
         a, self.window = config.attention, config.attention.window
         self.block_size = int(scratch.block_size)
         self.split_k = 4
+        proj_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
         self.qkv = prepare_projection(
             source,
             weights.qkv,
@@ -819,6 +825,7 @@ class Sm103DraftAttention:
             session=session,
             name=name + ".qkv",
             workspace=workspace,
+            **proj_kw,
         ).functional(session=session)
         self.q_norm = _norm(weights.query_norm, config.text["rms_norm_eps"])
         self.k_norm = _norm(weights.key_norm, config.text["rms_norm_eps"])
@@ -832,6 +839,7 @@ class Sm103DraftAttention:
             session=session,
             name=name + ".output",
             workspace=workspace,
+            **proj_kw,
         ).functional(session=session)
         self.reduce = PreparedAllReduce(
             scratch.partial,

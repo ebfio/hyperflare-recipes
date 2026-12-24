@@ -11,7 +11,7 @@ selected records with the dequantized latent as both key and value, softmax at
 the model's scale, and positions past the row's selected count or with
 negative indices masked.
 
-FlashInfer's Cake NoPE forward attends directly over the BF16 latents. Up to four
+FlashInfer's Cake NoPE forward attends directly over the BF16 latents. Up to sixteen
 decode rows use a split Triton reduction. Larger batches gather the selected
 records per row for Cake. Prefill dequantizes the request's context once and
 addresses that slab by logical position.
@@ -49,7 +49,7 @@ _COPY_BLOCK = 32
 SPLIT_ROWS = 64
 PARTIAL_ROWS = 512
 # Rows the Triton kernel attends; more go through Cake in slices that bound gathered scratch.
-TRITON_ROWS = 4
+TRITON_ROWS = 16
 CAKE_DECODE_ROWS = 128
 CAKE_PREFILL_ROWS = 2048
 _OWNERS = weakref.WeakValueDictionary()
@@ -144,7 +144,9 @@ def _merge_splits(PartialOut, PartialLse, Output, output_row_stride, output_head
     partials = (splits * ROWS + row).to(tl.int64)
     lse = tl.load(PartialLse + partials * HEADS + head)
     top = tl.max(lse, axis=0)
-    weights = tl.where(top > -float("inf"), tl.math.exp2(lse - top), 0.0)
+    active = top > -float("inf")
+    safe_top = tl.where(active, top, 0.0)
+    weights = tl.where(active, tl.math.exp2(lse - safe_top), 0.0)
     denominator = tl.sum(weights, axis=0)
     values = tl.load(PartialOut + (partials[:, None] * HEADS + head) * DIM + dims[None, :])
     merged = tl.sum(values * weights[:, None], axis=0)

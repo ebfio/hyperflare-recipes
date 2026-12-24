@@ -399,6 +399,7 @@ def _norm_rope_and_write_keys_kernel(
     Weight,
     Bias,
     PosPtr,
+    AxesPtr,
     InvFreqPtr,
     NormOut,
     Cache,
@@ -407,13 +408,16 @@ def _norm_rope_and_write_keys_kernel(
     raw_stride,
     out_stride,
     cache_stride,
+    pos_row_stride,
+    pos_col_stride,
     eps,
     attention_scaling,
     HADAMARD: tl.constexpr,
     POWER_OF_TWO_SCALE: tl.constexpr,
     WRITE_OUT: tl.constexpr,
+    IS_MROPE: tl.constexpr,
 ):
-    """FP32 LayerNorm(128, eps=1e-6) -> BF16 round -> in-register 64-dim interleaved RoPE -> FP8 cache write."""
+    """FP32 LayerNorm(128, eps=1e-6) -> BF16 round -> in-register 64-dim interleaved 1D/3D mRoPE -> FP8 write."""
     row = tl.program_id(0).to(tl.int64)
     dim = tl.arange(0, 128)
     slot = tl.load(Slots + row)
@@ -430,10 +434,14 @@ def _norm_rope_and_write_keys_kernel(
     # 2. In-register 64-dim interleaved-to-split-half RoPE on [:64], leaving [64:128] unrotated.
     first64, tail64 = tl.split(tl.trans(tl.reshape(normed, (2, 64))))
     k1_bf16, k2_bf16 = tl.split(tl.reshape(first64, (32, 2)))
-    pos = tl.load(PosPtr + row)
+    pair = tl.arange(0, 32)
+    if IS_MROPE:
+        axis = tl.load(AxesPtr + pair).to(tl.int64)
+        pos = tl.load(PosPtr + row * pos_row_stride + axis * pos_col_stride)
+    else:
+        pos = tl.load(PosPtr + row * pos_row_stride)
     valid_pos = pos >= 0
     safe_pos = tl.where(valid_pos, pos, 0).to(tl.float32)
-    pair = tl.arange(0, 32)
     freq = safe_pos * tl.load(InvFreqPtr + pair).to(tl.float32)
     cos = (tl.cos(freq) * attention_scaling).to(tl.bfloat16).to(tl.float32)
     sin = (tl.sin(freq) * attention_scaling).to(tl.bfloat16).to(tl.float32)
@@ -468,21 +476,29 @@ def _norm_rope_and_write_keys_kernel(
 def _rope_index_queries_kernel(
     QPtr,
     PosPtr,
+    AxesPtr,
     InvFreqPtr,
     QOutPtr,
     q_row_stride,
     q_head_stride,
     out_row_stride,
     out_head_stride,
+    pos_row_stride,
+    pos_col_stride,
     attention_scaling,
+    IS_MROPE: tl.constexpr,
 ):
-    """Apply 64-dim interleaved RoPE to ``q[:, :, :64]`` while preserving ``q[:, :, 64:128]``."""
+    """Apply 64-dim interleaved 1D/3D mRoPE to ``q[:, :, :64]`` while preserving ``q[:, :, 64:128]``."""
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
-    pos = tl.load(PosPtr + row)
+    pair = tl.arange(0, 32)
+    if IS_MROPE:
+        axis = tl.load(AxesPtr + pair).to(tl.int64)
+        pos = tl.load(PosPtr + row * pos_row_stride + axis * pos_col_stride)
+    else:
+        pos = tl.load(PosPtr + row * pos_row_stride)
     valid_pos = pos >= 0
     safe_pos = tl.where(valid_pos, pos, 0).to(tl.float32)
-    pair = tl.arange(0, 32)
     freq = safe_pos * tl.load(InvFreqPtr + pair).to(tl.float32)
     cos = (tl.cos(freq) * attention_scaling).to(tl.bfloat16).to(tl.float32)
     sin = (tl.sin(freq) * attention_scaling).to(tl.bfloat16).to(tl.float32)
@@ -492,8 +508,8 @@ def _rope_index_queries_kernel(
     q1 = tl.load(q_base + 2 * pair).to(tl.float32)
     q2 = tl.load(q_base + 2 * pair + 1).to(tl.float32)
     tail = tl.load(q_base + 64 + tl.arange(0, 64))
-    tl.store(o_base + pair, tl.where(valid_pos, (q1 * cos - q2 * sin).to(tl.bfloat16), 0.0))
-    tl.store(o_base + 32 + pair, tl.where(valid_pos, (q2 * cos + q1 * sin).to(tl.bfloat16), 0.0))
+    tl.store(o_base + pair, tl.where(valid_pos, (q1 * cos - q2 * sin).to(tl.bfloat16), 0.0).to(tl.bfloat16))
+    tl.store(o_base + 32 + pair, tl.where(valid_pos, (q2 * cos + q1 * sin).to(tl.bfloat16), 0.0).to(tl.bfloat16))
     tl.store(o_base + 64 + tl.arange(0, 64), tail)
 
 
@@ -548,8 +564,11 @@ def rope_index_queries(
     *,
     out: torch.Tensor | None = None,
     attention_scaling: float = 1.0,
+    mrope_axes: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Rotate first 64 dims of ``[rows, 32, 128]`` BF16 index queries with interleaved RoPE."""
+    """Rotate first 64 dims of ``[rows, 32, 128]`` BF16 index queries with interleaved 1D/3D mRoPE."""
+    from .glm_nsa_mla_sm103 import apply_interleaved_rope_reference, resolve_interleaved_rope_positions
+
     rows, heads, width = queries.shape
     if (heads, width) != (GLM_DSA_INDEX_HEADS, GLM_DSA_INDEX_DIM):
         raise ValueError(f"GlmMoeDsa index queries require [rows, 32, 128], got {tuple(queries.shape)}")
@@ -559,11 +578,12 @@ def rope_index_queries(
         )
     if out is not None:
         _validate_distinct_out(out, queries, fn_name="rope_index_queries")
+    is_mrope, pos_row_stride, pos_col_stride, axes_arg = resolve_interleaved_rope_positions(
+        positions, rows, mrope_axes
+    )
     if queries.device.type != "cuda":
-        from .glm_nsa_mla_sm103 import apply_interleaved_rope_reference
-
         q_rot = apply_interleaved_rope_reference(
-            queries[:, :, :64], positions, inv_freq, attention_scaling=attention_scaling
+            queries[:, :, :64], positions, inv_freq, attention_scaling=attention_scaling, mrope_axes=mrope_axes
         )
         res = torch.cat((q_rot, queries[:, :, 64:]), dim=-1)
         if out is not None:
@@ -574,13 +594,17 @@ def rope_index_queries(
     torch.library.wrap_triton(_rope_index_queries_kernel)[(rows, heads)](
         queries,
         positions,
+        axes_arg,
         inv_freq,
         dst,
         queries.stride(0),
         queries.stride(1),
         dst.stride(0),
         dst.stride(1),
+        pos_row_stride,
+        pos_col_stride,
         float(attention_scaling),
+        IS_MROPE=is_mrope,
         num_warps=2,
     )
     return dst
@@ -600,8 +624,11 @@ def norm_rope_and_write_fp8_index_keys(
     power_of_two: bool = False,
     attention_scaling: float = 1.0,
     out: torch.Tensor | None = None,
+    mrope_axes: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """LayerNorm(128, eps=1e-6) BEFORE 64-dim interleaved RoPE on [:64], then planar 132B FP8 write."""
+    """LayerNorm(128, eps=1e-6) BEFORE 64-dim interleaved 1D/3D mRoPE on [:64], then planar 132B FP8 write."""
+    from .glm_nsa_mla_sm103 import apply_interleaved_rope_reference, resolve_interleaved_rope_positions
+
     rows, width = raw_keys.shape
     if width != GLM_DSA_INDEX_DIM:
         raise ValueError(f"GlmMoeDsa index keys require width 128, got {width}")
@@ -611,14 +638,15 @@ def norm_rope_and_write_fp8_index_keys(
         )
     if out is not None:
         _validate_distinct_out(out, raw_keys, fn_name="norm_rope_and_write_fp8_index_keys")
+    is_mrope, pos_row_stride, pos_col_stride, axes_arg = resolve_interleaved_rope_positions(
+        positions, rows, mrope_axes
+    )
     if raw_keys.device.type != "cuda":
-        from .glm_nsa_mla_sm103 import apply_interleaved_rope_reference
-
         normed = torch.nn.functional.layer_norm(
             raw_keys.float(), (128,), weight.float(), bias.float(), eps=float(eps)
         ).to(torch.bfloat16)
         k_rot = apply_interleaved_rope_reference(
-            normed[:, :64], positions, inv_freq, attention_scaling=attention_scaling
+            normed[:, :64], positions, inv_freq, attention_scaling=attention_scaling, mrope_axes=mrope_axes
         )
         rotated = torch.cat((k_rot, normed[:, 64:]), dim=-1)
         if out is not None:
@@ -648,6 +676,7 @@ def norm_rope_and_write_fp8_index_keys(
         weight,
         bias,
         positions,
+        axes_arg,
         inv_freq,
         norm_out,
         flat_cache.view(torch.float8_e4m3fn),
@@ -656,11 +685,14 @@ def norm_rope_and_write_fp8_index_keys(
         raw_keys.stride(0),
         norm_out.stride(0),
         flat_cache.stride(0),
+        pos_row_stride,
+        pos_col_stride,
         float(eps),
         float(attention_scaling),
         HADAMARD=hadamard,
         POWER_OF_TWO_SCALE=power_of_two,
         WRITE_OUT=write_out,
+        IS_MROPE=is_mrope,
         num_warps=4,
     )
     return out
@@ -679,8 +711,10 @@ def glm_dsa_indexer_reference_cpu(
     weights_proj: torch.Tensor,
     eps: float = 1e-6,
     topk: int = GLM_DSA_TOPK,
+    mrope_axes: torch.Tensor | None = None,
+    causal_positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact reference CPU scorer for ``GlmMoeDsaIndexer`` unit tests."""
+    """Exact reference CPU scorer for ``GlmMoeDsaIndexer`` / ``GlmLoop`` unit tests."""
     from .glm_nsa_mla_sm103 import apply_interleaved_rope_reference
 
     rows = hidden_states.shape[0]
@@ -689,19 +723,30 @@ def glm_dsa_indexer_reference_cpu(
     norm_k = torch.nn.functional.layer_norm(
         raw_k.float(), (128,), k_norm_weight.float(), k_norm_bias.float(), eps=eps
     ).to(torch.bfloat16)
-    q = torch.cat((apply_interleaved_rope_reference(q[:, :, :64], positions, inv_freq), q[:, :, 64:]), dim=-1)
-    k = torch.cat((apply_interleaved_rope_reference(norm_k[:, :64], positions, inv_freq), norm_k[:, 64:]), dim=-1)
+    q = torch.cat(
+        (apply_interleaved_rope_reference(q[:, :, :64], positions, inv_freq, mrope_axes=mrope_axes), q[:, :, 64:]),
+        dim=-1,
+    )
+    k = torch.cat(
+        (apply_interleaved_rope_reference(norm_k[:, :64], positions, inv_freq, mrope_axes=mrope_axes), norm_k[:, 64:]),
+        dim=-1,
+    )
     scores = torch.relu(torch.einsum("rhd,td->rht", q.float(), k.float()) * (128.0 ** -0.5))
     head_w = torch.nn.functional.linear(hidden_states.bfloat16(), weights_proj.bfloat16()).float() * (32.0 ** -0.5)
     index_scores = torch.einsum("rh,rht->rt", head_w, scores)
-    causal = positions[:, None] >= positions[None, :]
+    pos_1d = (
+        causal_positions
+        if causal_positions is not None
+        else (positions if positions.ndim == 1 else torch.arange(rows, device=positions.device, dtype=torch.int64))
+    )
+    causal = pos_1d[:, None] >= pos_1d[None, :]
     index_scores = index_scores.masked_fill(~causal, float("-inf"))
     k_sel = min(topk, rows)
     top_idx = index_scores.topk(k_sel, dim=-1).indices.to(torch.int32)
     if k_sel < topk:
         pad = torch.full((rows, topk - k_sel), -1, dtype=torch.int32, device=hidden_states.device)
         top_idx = torch.cat((top_idx, pad), dim=-1)
-    lengths = (positions + 1).clamp(min=0, max=topk).to(torch.int32)
+    lengths = (pos_1d + 1).clamp(min=0, max=topk).to(torch.int32)
     return top_idx, lengths
 
 
@@ -713,6 +758,7 @@ class PreparedGlmDsaFP8Indexer:
     """
 
     PREFILL_SLICE_ROWS = 128
+    mrope_axes: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -729,6 +775,8 @@ class PreparedGlmDsaFP8Indexer:
         topk: int = GLM_DSA_TOPK,
         attention_scaling: float = 1.0,
         keys_only: bool = False,
+        mrope_axes: torch.Tensor | None = None,
+        compute_sms: int | None = None,
         session,
         name: str,
         workspace,
@@ -744,14 +792,16 @@ class PreparedGlmDsaFP8Indexer:
         self.attention_scaling = float(attention_scaling)
         self.keys_only = bool(keys_only)
         self.inv_freq = inv_freq
+        self.mrope_axes = mrope_axes
         self.k_norm_weight = weights["indexer.k_norm.weight"]
         self.k_norm_bias = weights["indexer.k_norm.bias"]
         self.cache = cache.view(-1, 64 * 132)
+        proj_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
 
         self.k_buf = declaration_tensor(examples, "glm5.idx.k_buf", (rows, 128), torch.bfloat16, device)
         self.wk = prepare_projection(
             source, weights["indexer.wk"], self.k_buf,
-            session=session, name=f"{name}.wk", workspace=workspace, activation_mode="auto",
+            session=session, name=f"{name}.wk", workspace=workspace, activation_mode="auto", **proj_kw,
         ).functional(session=session)
 
         if self.keys_only:
@@ -774,11 +824,11 @@ class PreparedGlmDsaFP8Indexer:
 
         self.wq_b = prepare_projection(
             query_latent, weights["indexer.wq_b"], self.q_buf,
-            session=session, name=f"{name}.wq_b", workspace=workspace, activation_mode="auto",
+            session=session, name=f"{name}.wq_b", workspace=workspace, activation_mode="auto", **proj_kw,
         ).functional(session=session)
         self.weights_proj = prepare_projection(
             source, weights["indexer.weights_proj"], self.w_buf,
-            session=session, name=f"{name}.weights_proj", workspace=workspace, activation_mode="auto",
+            session=session, name=f"{name}.weights_proj", workspace=workspace, activation_mode="auto", **proj_kw,
         ).functional(session=session)
 
         step = self.PREFILL_SLICE_ROWS if mode == "prefill" else rows
@@ -826,8 +876,11 @@ class PreparedGlmDsaFP8Indexer:
         source: torch.Tensor,
         positions: torch.Tensor,
         slots: torch.Tensor,
+        *,
+        mrope_axes: torch.Tensor | None = None,
     ) -> None:
         """Project, LayerNorm, rotate, and write FP8 index keys without query projection or top-k selection."""
+        axes = self.mrope_axes if mrope_axes is None else mrope_axes
         raw_k = self.wk(source)
         norm_rope_and_write_fp8_index_keys(
             raw_k,
@@ -841,6 +894,7 @@ class PreparedGlmDsaFP8Indexer:
             hadamard=False,
             power_of_two=False,
             attention_scaling=self.attention_scaling,
+            mrope_axes=axes,
         )
 
     def __call__(
@@ -851,21 +905,25 @@ class PreparedGlmDsaFP8Indexer:
         slots: torch.Tensor,
         pages: torch.Tensor,
         visible_lengths: torch.Tensor,
+        *,
+        mrope_axes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.keys_only or self.wq_b is None or self.weights_proj is None or not self.selectors:
             raise RuntimeError(
                 "PreparedGlmDsaFP8Indexer(keys_only=True) only supports write_keys_only(); full selection is disabled"
             )
+        axes = self.mrope_axes if mrope_axes is None else mrope_axes
         rows = source.shape[0]
         raw_q = self.wq_b(query_latent).view(rows, 32, 128)
         raw_w = self.weights_proj(source)
 
-        self.write_keys_only(source, positions, slots)
+        self.write_keys_only(source, positions, slots, mrope_axes=axes)
         rot_q = rope_index_queries(
             raw_q,
             positions,
             self.inv_freq,
             attention_scaling=self.attention_scaling,
+            mrope_axes=axes,
         )
         selected_lengths = visible_lengths.clamp(min=0, max=self.topk).to(torch.int32)
         if len(self.slices) == 1:

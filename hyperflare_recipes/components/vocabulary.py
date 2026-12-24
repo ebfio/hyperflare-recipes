@@ -22,7 +22,7 @@ class WidenedQuantizedProjection:
     """
 
     def __init__(self, source, weight, output, *, session, name, activation_mode="a16", workspace=None,
-                 rounded=None, plan_override=None):
+                 rounded=None, plan_override=None, compute_sms: int | None = None):
         if output.dtype != torch.float32 or output.shape != (source.shape[0], weight.out_features):
             raise ValueError("widened projection requires an FP32 [rows, out_features] output")
         if rounded is None:
@@ -31,9 +31,10 @@ class WidenedQuantizedProjection:
             raise ValueError("widened projection requires BF16 kernel output storage of the FP32 output's shape")
         self.output = output
         self.dtype = output.dtype
+        proj_sms_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
         self.projection = QuantizedProjection(source, weight, rounded, session=session, name=name,
                                               activation_mode=activation_mode, workspace=workspace,
-                                              plan_override=plan_override)
+                                              plan_override=plan_override, **proj_sms_kw)
 
     def functional(self, *, session):
         """Allocate the kernel's BF16 output and the FP32 result inside each forward."""
@@ -64,7 +65,7 @@ class PreparedVocabularyProjection:
 
     def __init__(self, source, weight, local_output, output, *, runtime, session,
                  coordinator, name, activation_mode="a16", buffers=None, row_indices=None, workspace=None, gather=True,
-                 plan_override=None):
+                 plan_override=None, compute_sms: int | None = None):
         rows = source.shape[0]
         if row_indices is None and (not 0 < output.shape[0] <= rows or not gather and output.shape[0] != rows):
             raise ValueError("vocabulary output must cover the projected rows or a gathered prefix")
@@ -75,11 +76,12 @@ class PreparedVocabularyProjection:
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
         self.row_indices = row_indices
+        proj_sms_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
         if isinstance(weight, torch.Tensor):
             if plan_override is not None:
                 raise ValueError("vocabulary projection plan_override requires a quantized head weight")
             self.projection = UnquantizedProjection(source, weight, local_output,
-                session=session, name=f"{name}.projection")
+                session=session, name=f"{name}.projection", **proj_sms_kw)
         elif isinstance(weight, TensorFP8Weight):
             if plan_override is not None:
                 raise ValueError("vocabulary projection plan_override is not supported for TensorFP8Weight")
@@ -89,11 +91,11 @@ class PreparedVocabularyProjection:
             if local_output.dtype == torch.float32:
                 self.projection = WidenedQuantizedProjection(source, weight, local_output,
                     session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace,
-                    plan_override=plan_override)
+                    plan_override=plan_override, **proj_sms_kw)
             else:
                 self.projection = QuantizedProjection(source, weight, local_output,
                     session=session, name=f"{name}.projection", activation_mode=activation_mode, workspace=workspace,
-                    plan_override=plan_override)
+                    plan_override=plan_override, **proj_sms_kw)
         self.local_only = not gather
         if self.local_only:
             self.output = local_output if row_indices is None else output

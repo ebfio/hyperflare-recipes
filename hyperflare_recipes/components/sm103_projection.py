@@ -534,8 +534,9 @@ class PreparedPackedProjection:
                     operands = ((values, scale_bytes, global_scale, expanded) if nvfp4
                                 else (values.view(torch.uint8), scale_bytes, expanded))
                     self.programs["expand"][_expand_grid(q)](*operands, *_expand_constants(q))
-                mm_bf16(source_2d, expanded.T, out=out_2d, backend=self.backend,
-                        workspace_buffer=workspace[_offsets(q)[2]:])
+                with _scoped_compute_sms(q.compute_sms):
+                    mm_bf16(source_2d, expanded.T, out=out_2d, backend=self.backend,
+                            workspace_buffer=workspace[_offsets(q)[2]:])
                 return out
             scale_start, alpha_start, _ = _offsets(q)
             packed_values = workspace[: rows * stored_k].view(torch.float8_e4m3fn)
@@ -751,13 +752,15 @@ class DenseProjectionQuery:
     in_features: int
     out_features: int
     out_dtype: str
+    compute_sms: int | None = None
 
 
 class PreparedDenseProjection:
     """One FlashInfer BF16 GEMM backend, writing BF16 or FP32 into caller-owned output."""
 
-    def __init__(self, backend):
+    def __init__(self, backend, *, compute_sms: int | None = None):
         self.backend = backend
+        self.compute_sms = None if compute_sms is None else int(compute_sms)
 
     def run(self, source, weight, out, bias=None, workspace=None):
         from flashinfer.gemm import mm_bf16
@@ -767,8 +770,9 @@ class PreparedDenseProjection:
         rows = source.numel() // source.shape[-1]
         if rows:
             kwargs = {"pdl": True} if self.backend == "cute-dsl" else {}
-            mm_bf16(source.view(rows, -1), weight.T, out=out.view(rows, -1), out_dtype=out.dtype,
-                    backend=self.backend, workspace_buffer=workspace, **kwargs)
+            with _scoped_compute_sms(self.compute_sms):
+                mm_bf16(source.view(rows, -1), weight.T, out=out.view(rows, -1), out_dtype=out.dtype,
+                        backend=self.backend, workspace_buffer=workspace, **kwargs)
         return out
 
 
@@ -788,8 +792,13 @@ DENSE_TUNING = native_contract(component_id=DENSE_COMPONENT, query_type=DensePro
 
 
 def dense_plan(query: DenseProjectionQuery, device) -> Plan:
-    return native_plan(contract=DENSE_TUNING, query=query, device=device, scratch_bytes=lambda tactic: 0,
-                       materialize=PreparedDenseProjection)
+    return native_plan(
+        contract=DENSE_TUNING,
+        query=query,
+        device=device,
+        scratch_bytes=lambda tactic: 0,
+        materialize=lambda tactic: PreparedDenseProjection(tactic, compute_sms=query.compute_sms),
+    )
 
 
 def bf16_out(source, weight, out, plan_handle, flags=None, workspace=None):

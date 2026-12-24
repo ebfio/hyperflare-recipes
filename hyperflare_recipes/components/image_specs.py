@@ -4,9 +4,12 @@
 
 """Recipe-owned ImageProcessorSpec definitions for official Hyperflare vision recipes."""
 
+from dataclasses import fields as _dataclass_fields
 import json
+import math
 from pathlib import Path
 
+from ignition.preparation import frontend as _ignition_frontend
 from ignition.preparation.frontend import ImageProcessorSpec, VideoInputSpec
 
 _QWEN_OPTIONAL_PROCESSOR_FIELDS = {
@@ -70,6 +73,90 @@ GLM53_IMAGE_SPEC = ImageProcessorSpec(
     },
     default_preprocessor="processor_config.json",
 )
+
+GLM_VIDEO_PIXELS_PER_TOKEN = 2 * 28 * 28
+
+GLM54_IMAGE_SPEC = ImageProcessorSpec(
+    profile="glm",
+    label="GLM",
+    processor_fields={"processor_class": "Glm5NextProcessor"},
+    image_processor_key="image_processor",
+    image_processor_fields={
+        "image_processor_type": "Glm5NextImageProcessor",
+        "patch_size": 14,
+        "temporal_patch_size": 2,
+        "merge_size": 2,
+        "patch_expand_factor": 1,
+        "min_image_tokens": 16,
+        "max_image_tokens": 8000,
+        "image_mean": [0.48145466, 0.4578275, 0.40821073],
+        "image_std": [0.26862954, 0.26130258, 0.27577711],
+    },
+    image_processor_optional_fields=_QWEN_OPTIONAL_PROCESSOR_FIELDS,
+    model_fields={"model_type": "glm_loop", "image_token_id": 154854, "video_token_id": 154855},
+    vision_fields={
+        "patch_size": 14,
+        "temporal_patch_size": 2,
+        "spatial_merge_size": 2,
+        "in_channels": 3,
+    },
+    default_preprocessor="processor_config.json",
+)
+
+
+def glm_video_spec(
+    *,
+    fps: float = 2.0,
+    min_frames: int = 2,
+    max_frames: int = 2048,
+    min_image_tokens: int = 16,
+    max_image_tokens: int = 240000,
+    framing: str | int = "timestamped_bracketed",
+) -> VideoInputSpec | None:
+    """Build a recipe-owned GLM-5.4 VideoInputSpec matching Glm5NextVideoProcessor."""
+    if type(min_image_tokens) is not int or min_image_tokens <= 0:
+        raise ValueError("unsupported GLM video min_image_tokens")
+    if type(max_image_tokens) is not int or max_image_tokens < min_image_tokens:
+        raise ValueError("unsupported GLM video max_image_tokens")
+    if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("unsupported video fps")
+    spec_cls = getattr(_ignition_frontend, "VideoInputSpec", VideoInputSpec)
+    if spec_cls is None:
+        return None
+    candidates = {
+        "temporal_patch_size": 2,
+        "chunk_frames": 2,
+        "fps": float(fps),
+        "min_frames": min_frames,
+        "max_frames": max_frames,
+        "min_pixels": min_image_tokens * GLM_VIDEO_PIXELS_PER_TOKEN,
+        "max_pixels": max_image_tokens * GLM_VIDEO_PIXELS_PER_TOKEN,
+        "framing": framing,
+        "label": "GLM",
+        "video_processor_key": "video_processor",
+        "video_processor_fields": {
+            "video_processor_type": "Glm5NextVideoProcessor",
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "patch_expand_factor": 1,
+            "min_image_tokens": min_image_tokens,
+            "max_image_tokens": max_image_tokens,
+            "fps": float(fps),
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+        },
+        "video_processor_optional_fields": _QWEN_OPTIONAL_PROCESSOR_FIELDS,
+    }
+    try:
+        accepted = {f.name for f in _dataclass_fields(spec_cls)}
+        kwargs = {k: v for k, v in candidates.items() if k in accepted}
+        return spec_cls(**kwargs)
+    except (TypeError, ValueError):
+        return None
+
+
+GLM54_VIDEO_SPEC = glm_video_spec()
 
 NEMOTRON_RADIO_IMAGE_SPEC = ImageProcessorSpec(
     profile="radio",

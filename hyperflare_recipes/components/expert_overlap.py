@@ -765,11 +765,12 @@ class ConcurrentSharedExpert:
         stream=None,
         accept_external_encoded: bool = False,
         stage_strided_external_a: bool = False,
+        allow_external_main: bool = False,
     ):
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
         from hyperflare_recipes.components.block_fp8 import BlockFP8Projection
 
-        if not isinstance(workspace, ScratchArena) or not parallel_plans:
+        if not isinstance(workspace, ScratchArena) or (not parallel_plans and not allow_external_main):
             raise ValueError("shared-expert overlap requires an arena and concurrent main-stream plans")
         self.activation = getattr(mlp, "activation", "swiglu")
         if self.activation not in ("swiglu", "relu2"):
@@ -984,7 +985,7 @@ class ConcurrentSharedExpert:
         self._schedule = schedule
 
     def refresh(self, parallel_plans, arena):
-        main_bytes = max(plan.memory_requirements().scratch_nbytes for plan in parallel_plans)
+        main_bytes = max((plan.memory_requirements().scratch_nbytes for plan in parallel_plans), default=0)
         shared_bytes = max(projection.plan.memory_requirements().scratch_nbytes for projection in self.projections)
         bases_nbytes = 0
         sk_nbytes = 0
@@ -994,7 +995,12 @@ class ConcurrentSharedExpert:
                 bases_nbytes = proj_bases
                 sk_nbytes = proj_sk
                 shared_bytes = max(shared_bytes, proj_bases + proj_sk)
-        _, self.workspace = arena.views(((main_bytes,), torch.uint8), ((shared_bytes,), torch.uint8))
+        if main_bytes > 0 and shared_bytes > 0:
+            _, self.workspace = arena.views(((main_bytes,), torch.uint8), ((shared_bytes,), torch.uint8))
+        elif shared_bytes > 0:
+            (self.workspace,) = arena.views(((shared_bytes,), torch.uint8))
+        else:
+            self.workspace = torch.empty(0, dtype=torch.uint8, device=arena.device)
         if self.outputs is not None:
             self.flag_tensors, self.flag_indices = pack_persistent_flags(
                 [ensure_persistent_flags(projection) for projection in self.projections]

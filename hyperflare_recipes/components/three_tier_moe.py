@@ -30,7 +30,71 @@ from hyperflare_recipes.components.sm103_nvfp4_csf_moe import PreparedTrtllmTier
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+@triton.jit
+def _combine_routed_shared_masked_kernel(
+    RoutedPtr,
+    SharedPtr,
+    PaddingPtr,
+    OutPtr,
+    routed_row_stride,
+    shared_row_stride,
+    out_row_stride,
+    HIDDEN: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    cols = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = cols < HIDDEN
+    is_pad = tl.load(PaddingPtr + row) != 0
+    out_off = row * out_row_stride + cols
+    if is_pad:
+        tl.store(OutPtr + out_off, tl.zeros((BLOCK_D,), dtype=OutPtr.dtype.element_ty), mask=mask)
+    else:
+        r = tl.load(RoutedPtr + row * routed_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        s = tl.load(SharedPtr + row * shared_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(OutPtr + out_off, (r + s).to(OutPtr.dtype.element_ty), mask=mask)
+
+
+def combine_routed_shared(
+    routed: torch.Tensor,
+    shared: torch.Tensor,
+    *,
+    valid_mask: torch.Tensor | None = None,
+    padding: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Combine routed and shared-expert outputs, zeroing padded rows in a single fused kernel on CUDA."""
+    if padding is None and valid_mask is None:
+        return routed + shared
+    if padding is None:
+        assert valid_mask is not None
+        padding = (~valid_mask).to(torch.uint8).contiguous()
+    if routed.device.type != "cuda":
+        keep = (padding == 0)[:, None]
+        summed = (routed.to(torch.float32) + shared.to(torch.float32)).to(routed.dtype)
+        return torch.where(keep, summed, torch.zeros_like(routed))
+    tokens, hidden = int(routed.shape[0]), int(routed.shape[1])
+    out = torch.empty_like(routed)
+    block_d = 512
+    grid = (tokens, triton.cdiv(hidden, block_d))
+    torch.library.wrap_triton(_combine_routed_shared_masked_kernel)[grid](
+        routed,
+        shared,
+        padding,
+        out,
+        routed.stride(0),
+        shared.stride(0),
+        out.stride(0),
+        HIDDEN=hidden,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return out
+
 
 DEFAULT_TP1_PARALLAX_COUNTS = (133, 0, 123)  # Single-GPU GB300 TP1 Parallax: 133 HBM + 123 Grace C2C
 # DFlash2 adds ~4.58 GiB BF16 draft weights (vs 2.95 GiB L=78 MTP) + 24 MiB/row context rings;
@@ -1960,6 +2024,9 @@ def _fake_parallax_prefill_exit_and_wait(
 class PreparedThreeTierMoE:
     """Single-GPU TP1 GB300 SM103 Parallax MoE block (MegaMoE decode + 1-buffer TMA prefill + fallback)."""
 
+    shared_overlap: object | None = None
+    overlap_shared_mlp: bool = False
+
     def __init__(
         self,
         *,
@@ -1977,11 +2044,14 @@ class PreparedThreeTierMoE:
         routed_scaling_factor: float = 2.5,
         top_k: int = 8,
         num_experts: int = 256,
+        shared_mlp_overlap: bool | None = None,
+        compute_sms: int | None = None,
         session,
         name: str,
         workspace,
         examples=None,
     ):
+        from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
         from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
@@ -2023,7 +2093,7 @@ class PreparedThreeTierMoE:
         )
         self.tier1_map, self.tier3_map = weights.tier_maps
 
-        # Shared MLP is used across ALL modes (including MegaMoE fused epilogue!).
+        # Shared MLP is used across ALL modes (including MegaMoE fused epilogue and aux-stream overlap).
         if examples is not None:
             shared_scratch = MLPScratch(
                 gate_up=declaration_tensor(examples, "glm5.moe.sh_gu", (tokens, 2 * weights.shared_intermediate_size), torch.bfloat16, device),
@@ -2032,7 +2102,8 @@ class PreparedThreeTierMoE:
             )
         else:
             shared_scratch = MLPScratch.allocate(tokens, hidden, weights.shared_intermediate_size, device)
-        self.shared_mlp = PreparedMLP(
+        shared_mlp_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
+        raw_shared_mlp = PreparedMLP(
             source,
             weights.shared,
             shared_scratch.gate_up,
@@ -2044,7 +2115,10 @@ class PreparedThreeTierMoE:
             swiglu_limit=float("inf"),
             round_silu=False,
             activation_mode="auto",
-        ).functional(session=session)
+            **shared_mlp_kw,
+        )
+        self.shared_overlap: ConcurrentSharedExpert | None = None
+        self.overlap_shared_mlp: bool = False
 
         # Mode 1: Standalone 1-GPU SM103 MegaMoE for TP1 decode (M <= 64).
         self.mega_moe = None
@@ -2108,6 +2182,25 @@ class PreparedThreeTierMoE:
                 use_dynamic_mover=True,
             )
             self.mega_error_flag = getattr(mega_runtime, "error_flag", None)
+            can_overlap_shared = (
+                device.type == "cuda"
+                and isinstance(workspace, ScratchArena)
+                and workspace.overlap
+                and getattr(raw_shared_mlp.up_projection, "plan", None) is not None
+                and getattr(raw_shared_mlp.down_projection, "plan", None) is not None
+            )
+            if can_overlap_shared:
+                self.shared_overlap = ConcurrentSharedExpert(
+                    raw_shared_mlp,
+                    parallel_plans=(),
+                    session=session,
+                    workspace=workspace,
+                    allow_external_main=True,
+                ).functional(session=session)
+                self.shared_mlp = raw_shared_mlp
+                self.overlap_shared_mlp = True if shared_mlp_overlap is None else bool(shared_mlp_overlap)
+            else:
+                self.shared_mlp = raw_shared_mlp.functional(session=session)
             self.router_proj = None
             self.router = None
             self.tier1 = None
@@ -2117,6 +2210,8 @@ class PreparedThreeTierMoE:
             self.tier3_slices = ()
             self.tier3_by_size = {}
             return
+
+        self.shared_mlp = raw_shared_mlp.functional(session=session)
 
         router_logits = declaration_tensor(examples, "glm5.moe.router_logits", (tokens, num_experts), torch.float32, device)
         if examples is not None:
@@ -2258,7 +2353,29 @@ class PreparedThreeTierMoE:
 
         # Mode 1: Standalone 1-GPU SM103 MegaMoE decode (M <= 64).
         if self.mega_moe is not None and dyn is not None:
-            shared_out = self.shared_mlp(hidden_states)
+            hidden_c = hidden_states.contiguous()
+            if self.shared_overlap is not None and self.overlap_shared_mlp:
+                # Fork shared_mlp onto the high-priority auxiliary stream before launching MegaMoE
+                # so shared_mlp runs on idle compute SMs alongside route + C2C cold-expert tail.
+                pending_shared = self.shared_overlap.start(hidden_c)
+                padding = (~valid_mask).to(torch.uint8).contiguous() if valid_mask is not None else None
+                routed_out = self.mega_moe.forward(
+                    hidden_c,
+                    self.router_weight,
+                    self.correction_bias,
+                    self.a1_gscale,
+                    global_to_r0_map=dyn.global_to_r0_map,
+                    live_slot_map=dyn.live_slot_map,
+                    shared_out=None,
+                    error_flag=self.mega_error_flag,
+                    layer_epoch=dyn.layer_epoch,
+                    mover_queue_hdr=dyn.queue_header,
+                    padding=padding,
+                )
+                shared_out = self.shared_overlap.finish(pending_shared, routed_out)
+                return combine_routed_shared(routed_out, shared_out, padding=padding)
+
+            shared_out = self.shared_mlp(hidden_c)
             if valid_mask is not None:
                 # Inactive rows carry finite embeddings (decoder.py embeds token 0) and glm53_route_mega.cu
                 # masks padded rows out of routing, predict_ring, and GEMM tiles so routed acc stays 0.0f.
@@ -2270,7 +2387,7 @@ class PreparedThreeTierMoE:
                 sh_in = shared_out.contiguous()
                 padding = None
             return self.mega_moe.forward(
-                hidden_states.contiguous(),
+                hidden_c,
                 self.router_weight,
                 self.correction_bias,
                 self.a1_gscale,

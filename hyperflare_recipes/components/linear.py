@@ -76,9 +76,10 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         raise ValueError(f"{name}: encoded requires a blockscaled QuantizedProjection")
     if isinstance(weight, GroupedLinearWeights):
         return PreparedProjectionGroup(source, weight, output, session=session, name=name, workspace=workspace,
-                                       activation_mode=activation_mode, staging=staging)
+                                       activation_mode=activation_mode, staging=staging, compute_sms=compute_sms)
     if isinstance(weight, torch.Tensor):
-        return UnquantizedProjection(source, weight, output, session=session, name=name, bias=bias)
+        return UnquantizedProjection(source, weight, output, session=session, name=name, bias=bias,
+                                     compute_sms=compute_sms)
     if isinstance(weight, BlockFP8Weight):
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
@@ -113,13 +114,15 @@ def _resolve_projection_output(
 class PreparedProjectionGroup:
     """Project one source into ordered output slices with compatible weights fused."""
 
-    def __init__(self, source, weight, output, *, session, name, workspace, activation_mode, staging):
+    def __init__(self, source, weight, output, *, session, name, workspace, activation_mode, staging,
+                 compute_sms: int | None = None):
         from .block_fp8 import BlockFP8Weight
         from .tensor_fp8 import TensorFP8Weight
 
         self.output = output
         self.widths = weight.widths
         self.projections, self.copies = [], []
+        proj_kw = {"compute_sms": compute_sms} if compute_sms is not None else {}
         for index, (part, target) in enumerate(zip(weight.parts, output.split(weight.widths, dim=-1), strict=True)):
             destination = target
             if not isinstance(part, (torch.Tensor, BlockFP8Weight, TensorFP8Weight)) and not target.is_contiguous():
@@ -128,7 +131,7 @@ class PreparedProjectionGroup:
                     raise ValueError("mixed packed projections require caller-owned contiguous staging")
                 destination = staging.view(-1)[:target.numel()].view(target.shape)
             self.projections.append(prepare_projection(source, part, destination, session=session,
-                name=f"{name}.part{index}", workspace=workspace, activation_mode=activation_mode))
+                name=f"{name}.part{index}", workspace=workspace, activation_mode=activation_mode, **proj_kw))
             self.copies.append(None if destination is target else target)
         self.plans = tuple(projection.plan for projection in self.projections)
 
@@ -248,6 +251,7 @@ class UnquantizedProjection:
         name: str,
         bias: torch.Tensor | None = None,
         alpha: float = 1.0,
+        compute_sms: int | None = None,
         plan_override=None,
     ) -> None:
         if any(t.dtype not in (torch.bfloat16, torch.float32) for t in (source, weight, output)):
@@ -270,7 +274,7 @@ class UnquantizedProjection:
             self.weight, self.bias, self.output = weight, None, output
             self.plan = sm103_projection.dense_plan(sm103_projection.DenseProjectionQuery(
                 source.numel() // source.shape[-1], source.shape[-1], output.shape[-1],
-                str(output.dtype).removeprefix("torch.")), source.device)
+                str(output.dtype).removeprefix("torch."), compute_sms=compute_sms), source.device)
             declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
                 run=lambda: state.run(source, weight, out=output)),
                 benchmark_call=partial(bf16_fixtures.benchmark_call,

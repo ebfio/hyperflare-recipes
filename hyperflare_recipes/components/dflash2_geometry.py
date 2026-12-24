@@ -18,6 +18,98 @@ def _matches(actual, expected) -> bool:
     return actual == expected
 
 
+def normalize_dflash2_speculator_config(raw: dict) -> dict:
+    """Normalize ``speculators v0.10.0a21`` ``DFlash2SpeculatorConfig`` into flat DFlash2 form.
+
+    Preserves legacy flat ``dflash_config`` snapshots (e.g. ``incoai/GLM-5.3-DFlash2``) unchanged.
+    For ``DFlash2SpeculatorConfig`` snapshots (e.g. ``Inferact/GLM-5.4-DFlash2``):
+      * unwraps ``transformer_layer_config`` as the base Qwen3 decoder dict;
+      * converts 1-based ``aux_hidden_state_layer_ids`` into 0-based ``dflash_config.target_layer_ids``;
+      * maps ``sliding_window_non_causal: true`` -> ``is_causal: false``;
+      * copies top-level ``block_size``, ``mask_token_id``, ``conv_kernel_size``, ``conv_group_size``,
+        ``selector_rank``, ``selector_top_k``, and optional ``sample_from_anchor`` into ``dflash_config``.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("DFlash2 config must be a JSON object")
+    if isinstance(raw.get("dflash_config"), dict):
+        return raw
+
+    layer_cfg = raw.get("transformer_layer_config")
+    spec_cfg = raw.get("speculators_config")
+    is_speculator = (
+        isinstance(layer_cfg, dict)
+        and (
+            raw.get("speculators_model_type") == "dflash2"
+            or (isinstance(spec_cfg, dict) and spec_cfg.get("algorithm") == "dflash2")
+        )
+    )
+    if not is_speculator:
+        return raw
+
+    normalized = dict(layer_cfg)
+    if "architectures" in raw:
+        normalized["architectures"] = list(raw["architectures"])
+    if "dtype" in raw and raw["dtype"] is not None:
+        normalized["dtype"] = raw["dtype"]
+    if "tie_word_embeddings" in raw and raw["tie_word_embeddings"] is not None:
+        normalized["tie_word_embeddings"] = raw["tie_word_embeddings"]
+
+    if "sliding_window_non_causal" in raw:
+        raw_non_causal = raw["sliding_window_non_causal"]
+        if type(raw_non_causal) is not bool:
+            raise ValueError("DFlash2SpeculatorConfig sliding_window_non_causal must be a boolean")
+        normalized["is_causal"] = not raw_non_causal
+    elif "is_causal" in raw:
+        normalized["is_causal"] = raw["is_causal"]
+    else:
+        normalized["is_causal"] = False
+
+    if "draft_vocab_size" in raw and raw["draft_vocab_size"] is not None:
+        draft_vocab = raw["draft_vocab_size"]
+        if type(draft_vocab) is not int or draft_vocab <= 0:
+            raise ValueError("DFlash2SpeculatorConfig draft_vocab_size must be a positive integer")
+        if "vocab_size" in normalized and normalized["vocab_size"] != draft_vocab:
+            raise ValueError("DFlash2SpeculatorConfig draft_vocab_size disagrees with transformer_layer_config.vocab_size")
+        normalized["vocab_size"] = draft_vocab
+
+    aux_ids = raw.get("aux_hidden_state_layer_ids")
+    if not isinstance(aux_ids, list) or not aux_ids or any(type(i) is not int or i < 1 for i in aux_ids):
+        raise ValueError("DFlash2SpeculatorConfig requires non-empty 1-based integer aux_hidden_state_layer_ids")
+    target_layer_ids = [i - 1 for i in aux_ids]
+
+    dflash_options: dict[str, object] = {
+        "target_layer_ids": target_layer_ids,
+    }
+    for key in (
+        "block_size",
+        "mask_token_id",
+        "conv_kernel_size",
+        "conv_group_size",
+        "selector_rank",
+        "selector_top_k",
+        "sample_from_anchor",
+        "final_logit_softcapping",
+        "selector_softcap_mode",
+        "output_multiplier",
+        "input_embedding_scale",
+    ):
+        if key in raw and raw[key] is not None:
+            dflash_options[key] = raw[key]
+    normalized["dflash_config"] = dflash_options
+
+    for meta_key in (
+        "aux_hidden_state_layer_ids",
+        "sliding_window_non_causal",
+        "speculators_config",
+        "speculators_model_type",
+        "speculators_version",
+        "target_hidden_size",
+    ):
+        if meta_key in raw:
+            normalized[meta_key] = raw[meta_key]
+    return normalized
+
+
 def conv_geometry(config) -> tuple[int, int]:
     """Return validated (conv_kernel_size, conv_group_size) from a DFlash2 draft config."""
     options = config.text.get("dflash_config")
@@ -67,8 +159,14 @@ class DFlash2Config:
         return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()), **kwargs)
 
     @classmethod
+    def from_snapshot(cls, snapshot, **kwargs):
+        """Alias for ``load(snapshot, **kwargs)`` supporting both legacy and speculators v0.10 configs."""
+        return cls.load(snapshot, **kwargs)
+
+    @classmethod
     def from_dict(cls, text, *, target_hidden, target_vocabulary, target_layers, expected,
                   allow_final_norm_tap=False):
+        text = normalize_dflash2_speculator_config(text)
         required = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
             dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
             use_sliding_window=True, is_causal=expected.get("is_causal", False))
@@ -149,6 +247,10 @@ class DFlash2Config:
         return bool(self.text.get("is_causal", False))
 
     @property
+    def sample_from_anchor(self) -> bool:
+        return bool(self.text.get("dflash_config", {}).get("sample_from_anchor", False))
+
+    @property
     def final_logit_softcapping(self):
         return self.text.get("dflash_config", {}).get("final_logit_softcapping")
 
@@ -217,4 +319,3 @@ def draft_context_specs(config, shard):
     for layer in range(config.layers):
         for name, width in (("key", geometry.key_dim), ("value", geometry.value_dim)):
             yield f"draft{layer}.{name}", (geometry.window, heads, width), torch.float8_e4m3fn
-

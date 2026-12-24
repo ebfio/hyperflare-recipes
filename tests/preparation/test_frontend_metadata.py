@@ -60,7 +60,7 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
                               "presence_penalty": {"min": 0., "max": 2.}}
     elif recipe.name == "deepseek41":
         expected["ranges"] = {"repetition_penalty": {"min": 1., "max": 1.1}}
-    elif recipe.name == "glm5":
+    elif recipe.name in ("glm5", "glm54"):
         expected["ranges"] = {"temperature": {"min": .7, "max": 1.}, "top_p": {"min": .95, "max": 1.}}
     elif recipe.name == "glm53":
         expected["ranges"] = {"temperature": {"min": .95, "max": 1.}, "top_p": {"min": .95, "max": 1.}}
